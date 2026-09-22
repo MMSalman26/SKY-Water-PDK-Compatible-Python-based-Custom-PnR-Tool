@@ -320,8 +320,9 @@ def run_drc(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
     if do_geom:
         for layer, rects in by_layer.items():
             min_sp = _layer_spacing(tech, layer, pitch)
+            merged = _coalesce_colinear(rects)
             violations.extend(
-                _rect_short_spacing(rects, layer, min_sp, same_net_scale)
+                _rect_short_spacing(merged, layer, min_sp, same_net_scale)
             )
 
     if obs:
@@ -368,6 +369,75 @@ def run_drc(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
             "obs": len(obs),
         },
     }
+
+
+def _coalesce_colinear(rects: List[MetalRect]) -> List[MetalRect]:
+    """Merge abutting same-net wires on one centerline so DRC sees one shape."""
+    if len(rects) < 2:
+        return rects
+    horiz: Dict[Tuple[str, int, int], List[MetalRect]] = defaultdict(list)
+    vert: Dict[Tuple[str, int, int], List[MetalRect]] = defaultdict(list)
+    other: List[MetalRect] = []
+    for r in rects:
+        if r.kind != "wire":
+            other.append(r)
+            continue
+        x0, y0, x1, y1 = r.bbox
+        dx, dy = x1 - x0, y1 - y0
+        if dy <= dx and dy < max(dx, 1.0):
+            cy = int(round((y0 + y1) * 500))
+            th = int(round(dy * 500))
+            horiz[(r.net, cy, th)].append(r)
+        elif dx < dy:
+            cx = int(round((x0 + x1) * 500))
+            th = int(round(dx * 500))
+            vert[(r.net, cx, th)].append(r)
+        else:
+            other.append(r)
+
+    def _merge(group: List[MetalRect], along_x: bool) -> List[MetalRect]:
+        if len(group) == 1:
+            return group
+        spans = []
+        for r in group:
+            if along_x:
+                spans.append((r.bbox[0], r.bbox[2], r))
+            else:
+                spans.append((r.bbox[1], r.bbox[3], r))
+        spans.sort(key=lambda t: t[0])
+        out: List[MetalRect] = []
+        lo, hi, proto = spans[0]
+        for a, b, r in spans[1:]:
+            if a <= hi + 1e-4:
+                hi = max(hi, b)
+            else:
+                out.append(_stretched(proto, lo, hi, along_x))
+                lo, hi, proto = a, b, r
+        out.append(_stretched(proto, lo, hi, along_x))
+        return out
+
+    merged: List[MetalRect] = list(other)
+    for group in horiz.values():
+        merged.extend(_merge(group, True))
+    for group in vert.values():
+        merged.extend(_merge(group, False))
+    return merged
+
+
+def _stretched(proto: MetalRect, lo: float, hi: float, along_x: bool) -> MetalRect:
+    x0, y0, x1, y1 = proto.bbox
+    if along_x:
+        bbox = (lo, y0, hi, y1)
+    else:
+        bbox = (x0, lo, x1, hi)
+    return MetalRect(
+        net=proto.net,
+        layer=proto.layer,
+        bbox=bbox,
+        width_um=proto.width_um,
+        kind=proto.kind,
+        horizontal=along_x,
+    )
 
 
 def _rect_short_spacing(

@@ -46,6 +46,7 @@ class GlobalRouter(RoutingAlgorithm):
         weight = float(rcfg.get("congestion_weight", 3.0))
         pattern_routing = bool(rcfg.get("pattern_routing", True))
         overflow_passes = max(0, int(rcfg.get("overflow_passes", 3)))
+        history_cost = float(rcfg.get("history_cost", 0.5))
         h_layers = _direction_layers(
             design, rcfg, "horizontal_layers", "horizontal_layer", "horizontal"
         )
@@ -74,6 +75,8 @@ class GlobalRouter(RoutingAlgorithm):
         occ_v = [[0] * n_v for _ in v_layers]
         total_h = [0] * n_h
         total_v = [0] * n_v
+        hist_h = [0.0] * n_h
+        hist_v = [0.0] * n_v
 
         blocked_h: set = set()
         blocked_v: set = set()
@@ -109,7 +112,17 @@ class GlobalRouter(RoutingAlgorithm):
             for sink in terminals[1:]:
                 path: Optional[List[GridPos]] = None
                 if pattern_routing:
-                    path = self._pattern_route(source, sink, blocked_h, blocked_v, gh, gh_edges)
+                    path = self._pattern_route(
+                        source,
+                        sink,
+                        blocked_h,
+                        blocked_v,
+                        gw,
+                        gh,
+                        gh_edges,
+                        total_h,
+                        total_v,
+                    )
                 if path is None:
                     path = self._route_one(
                         source,
@@ -125,6 +138,8 @@ class GlobalRouter(RoutingAlgorithm):
                         weight,
                         blocked_h,
                         blocked_v,
+                        hist_h,
+                        hist_v,
                     )
                 if path is None:
                     path = self._manhattan(source, sink)
@@ -185,6 +200,8 @@ class GlobalRouter(RoutingAlgorithm):
                         weight * 1.5,
                         blocked_h,
                         blocked_v,
+                        hist_h,
+                        hist_v,
                     )
                     if path is None:
                         path = self._manhattan(source, sink)
@@ -210,6 +227,13 @@ class GlobalRouter(RoutingAlgorithm):
                 net_edges[net] = (all_edges, terminals)
                 if used_fallback and net not in meta_flags:
                     meta_flags.append(net)
+            if history_cost > 0:
+                for eid, used in enumerate(total_h):
+                    if used > cap_h:
+                        hist_h[eid] += history_cost
+                for eid, used in enumerate(total_v):
+                    if used > cap_v:
+                        hist_v[eid] += history_cost
 
         routing = add_pin_stubs(design, routing, config)
         design.meta["routing_fallbacks"] = meta_flags
@@ -223,10 +247,13 @@ class GlobalRouter(RoutingAlgorithm):
         dst: GridPos,
         blocked_h: Set[int],
         blocked_v: Set[int],
+        gw: int,
         gh: int,
         gh_edges: int,
+        total_h: Optional[Sequence[int]] = None,
+        total_v: Optional[Sequence[int]] = None,
     ) -> Optional[List[GridPos]]:
-        """Try L-shape then Z-shape patterns; return None if blocked."""
+        """Try L-shape then Z-shape patterns; keep the least congested clear one."""
         if src == dst:
             return [src]
         candidates = [
@@ -246,10 +273,18 @@ class GlobalRouter(RoutingAlgorithm):
                 _via_point_path(src, (src[0], my + off), (dst[0], my + off), dst)
             )
 
+        best: Optional[List[GridPos]] = None
+        best_cost = 1e30
         for path in candidates:
-            if path and _path_clear(path, blocked_h, blocked_v, gh, gh_edges):
-                return path
-        return None
+            if not path or any(x < 0 or y < 0 or x >= gw or y >= gh for x, y in path):
+                continue
+            if not _path_clear(path, blocked_h, blocked_v, gh, gh_edges):
+                continue
+            cost = _path_usage(path, total_h, total_v, gh, gh_edges)
+            if cost < best_cost:
+                best = path
+                best_cost = cost
+        return best
 
     @staticmethod
     def _net_terminals(
@@ -313,6 +348,8 @@ class GlobalRouter(RoutingAlgorithm):
         weight: float,
         blocked_h: Optional[set] = None,
         blocked_v: Optional[set] = None,
+        hist_h: Optional[Sequence[float]] = None,
+        hist_v: Optional[Sequence[float]] = None,
     ) -> Optional[List[GridPos]]:
         if src == dst:
             return [src]
@@ -364,7 +401,12 @@ class GlobalRouter(RoutingAlgorithm):
                     (eid - 1) in blocked_v or (eid + 1) in blocked_v or eid in blocked_v
                 ):
                     soft = weight * 0.35
-                ncost = cost + 1.0 + 0.08 * used + soft + (weight * over if over > 0 else 0.0)
+                hist = 0.0
+                if dy == 0 and hist_h is not None and eid < len(hist_h):
+                    hist = float(hist_h[eid])
+                elif dy != 0 and hist_v is not None and eid < len(hist_v):
+                    hist = float(hist_v[eid])
+                ncost = cost + 1.0 + 0.08 * used + soft + hist + (weight * over if over > 0 else 0.0)
                 nb = (nx, ny)
                 if ncost < best.get(nb, 1e30):
                     best[nb] = ncost
@@ -439,6 +481,56 @@ def _path_clear(
             if eid in blocked_v:
                 return False
     return True
+
+
+def _path_usage(
+    path: List[GridPos],
+    total_h: Optional[Sequence[int]],
+    total_v: Optional[Sequence[int]],
+    gh: int,
+    gh_edges: int,
+) -> float:
+    """Sum of present occupancy along a pattern. Lower is the preferred L/Z."""
+    if total_h is None or total_v is None:
+        return 0.0
+    cost = 0.0
+    for i in range(len(path) - 1):
+        x0, y0 = path[i]
+        x1, y1 = path[i + 1]
+        if y0 == y1:
+            eid = min(x0, x1) * gh + y0
+            if 0 <= eid < len(total_h):
+                cost += float(total_h[eid])
+        else:
+            eid = x0 * gh_edges + min(y0, y1)
+            if 0 <= eid < len(total_v):
+                cost += float(total_v[eid])
+    return cost
+
+
+def _path_usage(
+    path: List[GridPos],
+    total_h: Optional[Sequence[int]],
+    total_v: Optional[Sequence[int]],
+    gh: int,
+    gh_edges: int,
+) -> float:
+    """Sum of present occupancy along a pattern. Lower is the preferred L/Z."""
+    if total_h is None or total_v is None:
+        return 0.0
+    cost = 0.0
+    for i in range(len(path) - 1):
+        x0, y0 = path[i]
+        x1, y1 = path[i + 1]
+        if y0 == y1:
+            eid = min(x0, x1) * gh + y0
+            if 0 <= eid < len(total_h):
+                cost += float(total_h[eid])
+        else:
+            eid = x0 * gh_edges + min(y0, y1)
+            if 0 <= eid < len(total_v):
+                cost += float(total_v[eid])
+    return cost
 
 
 def _path_runs(path: List[GridPos]) -> List[Run]:

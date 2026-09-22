@@ -80,7 +80,8 @@ routing:
   congestion_weight: 4.0
   pin_stubs: true
   avoid_power: true
-  pattern_routing: true   # L/Z pattern pass before maze
+  history_cost: 0.5       # PathFinder penalty added to edges that stayed over capacity
+  pattern_routing: true   # L/Z pattern pass before maze; pick the least used shape
   overflow_passes: 4      # rip-up & reroute congested nets
 
 # Placement (RePlAce global + OpenDP/Abacus detailed inspired)
@@ -98,6 +99,8 @@ placement:
   max_step_um: 2.0
   io_pull: 0.01         # pull cells tied to ports toward die edges
   rect_pull: 0.04       # soft pull toward uniform rectangular slots
+  timing_weight: 0.35   # extra pull on nets longer than the median HPWL
+  refine_passes: 2      # adjacent in-row swaps that cut HPWL
 
 # Tapcell insertion (no fillers)
 tap:

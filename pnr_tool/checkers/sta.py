@@ -72,6 +72,11 @@ def _seg_rc(seg: dict, tech: dict, default_layer: str = "met2") -> Tuple[float, 
     return r_per * length, c_per * length, layer
 
 
+def _combine_slew(cell_slew: float, wire_slew: float) -> float:
+    """Ramp slew in quadrature (Bakoglu), not a linear sum."""
+    return math.hypot(float(cell_slew), float(wire_slew))
+
+
 def _d2m_delay(elmore_ns: float) -> float:
     """D2M two-pole delay vs first-moment Elmore (Kahng/Pillage ~1.047×)."""
     return float(elmore_ns) * 1.047
@@ -329,7 +334,8 @@ def _tree_net_electricals(
                 r, c_edge = edge_rc.get((u, v), (0.0, 0.0))
                 c_down = c_edge * 0.5 + sub_c.get(v, 0.0)
                 d = delay_to[u] + 0.69 * r * c_down * 1e9
-                s = slew_to[u] + 0.69 * r * (c_edge + sub_c.get(v, 0.0)) * 1e9 * 0.5
+                wire_s = 0.69 * r * (c_edge + sub_c.get(v, 0.0)) * 1e9 * 0.5
+                s = _combine_slew(slew_to[u], wire_s)
                 delay_to[v] = d
                 slew_to[v] = s
                 pre.append(v)
@@ -839,7 +845,7 @@ def run_sta(
                     wd_min = wd * rc_min
                     sink_max = arr_max + wd_max
                     sink_min = arr_min + wd_min
-                    sink_slew = out_slew + ws
+                    sink_slew = _combine_slew(out_slew, ws)
                     if sink_max > at_max.get(key, -1.0):
                         at_max[key] = sink_max
                         slew[key] = sink_slew

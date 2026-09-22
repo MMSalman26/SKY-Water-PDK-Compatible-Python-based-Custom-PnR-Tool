@@ -488,6 +488,35 @@ def _floating_nodes(
     return [i for i in range(n) if int(labels[i]) not in supply_labels]
 
 
+def _bin_buckets(coords: np.ndarray, pitch: float) -> Dict[Tuple[int, int], List[int]]:
+    buckets: Dict[Tuple[int, int], List[int]] = {}
+    keys = np.floor(coords / pitch).astype(np.int64)
+    for i, (ix, iy) in enumerate(keys):
+        buckets.setdefault((int(ix), int(iy)), []).append(i)
+    return buckets
+
+
+def _bucket_hits(
+    buckets: Dict[Tuple[int, int], List[int]],
+    x: float,
+    y: float,
+    pitch: float,
+    rings: int = 2,
+) -> List[int]:
+    ix = int(np.floor(x / pitch))
+    iy = int(np.floor(y / pitch))
+    found: List[int] = []
+    for ring in range(rings + 1):
+        for dx in range(-ring, ring + 1):
+            for dy in range(-ring, ring + 1):
+                if ring and max(abs(dx), abs(dy)) != ring:
+                    continue
+                found.extend(buckets.get((ix + dx, iy + dy), ()))
+        if found:
+            return found
+    return found
+
+
 def _nearest_node_voltages(
     xs: np.ndarray,
     ys: np.ndarray,
@@ -497,7 +526,7 @@ def _nearest_node_voltages(
     node_layers: Optional[Sequence[str]] = None,
     prefer_layer: Optional[str] = None,
 ) -> np.ndarray:
-    """Sample rail voltage at each (x,y) from the nearest connected grid node."""
+    """Sample rail voltage with a binned 4-neighbor IDW (same idea as current injection)."""
     n = int(xs.size)
     out = np.full(n, np.nan, dtype=float)
     if n == 0 or not connected or V is None or len(V) == 0:
@@ -508,12 +537,43 @@ def _nearest_node_voltages(
         if subset:
             pool = subset
     coords = np.asarray([node_xy[i] for i in pool], dtype=float)
+    if coords.size == 0:
+        return out
+    span = float(
+        max(coords[:, 0].max() - coords[:, 0].min(), coords[:, 1].max() - coords[:, 1].min(), 4.0)
+    )
+    pitch = max(span / max(np.sqrt(len(pool)), 1.0), 2.0)
+    buckets = _bin_buckets(coords, pitch) if len(pool) > 48 else {}
     conn_idx = np.asarray(pool, dtype=np.int64)
     for i, (x, y) in enumerate(zip(xs, ys)):
-        d2 = (coords[:, 0] - float(x)) ** 2 + (coords[:, 1] - float(y)) ** 2
-        nearest = int(conn_idx[int(np.argmin(d2))])
-        vv = float(V[nearest])
-        out[i] = vv if np.isfinite(vv) else np.nan
+        xf, yf = float(x), float(y)
+        if buckets:
+            local = _bucket_hits(buckets, xf, yf, pitch, rings=3)
+            if not local:
+                local = list(range(len(pool)))
+        else:
+            local = list(range(len(pool)))
+        loc = np.asarray(local, dtype=np.int64)
+        d2 = (coords[loc, 0] - xf) ** 2 + (coords[loc, 1] - yf) ** 2
+        k = min(4, int(d2.size))
+        if k <= 1:
+            pick = int(loc[int(np.argmin(d2))])
+            vv = float(V[int(conn_idx[pick])])
+            out[i] = vv if np.isfinite(vv) else np.nan
+            continue
+        top = np.argpartition(d2, k - 1)[:k]
+        dist = np.sqrt(np.maximum(d2[top], 0.0))
+        w = 1.0 / np.maximum(dist, 1e-6)
+        w /= float(np.sum(w))
+        ids = conn_idx[loc[top]]
+        acc = 0.0
+        ok = False
+        for wid, nid in zip(w, ids):
+            vv = float(V[int(nid)])
+            if np.isfinite(vv):
+                acc += float(wid) * vv
+                ok = True
+        out[i] = acc if ok else np.nan
     return out
 
 
@@ -699,11 +759,43 @@ def _tap_injections(
         sub_coords = coords
 
     out: List[Tuple[List[int], List[float], float]] = []
+    use_bins = int(sub_coords.shape[0]) > 80
+    buckets = None
+    pitch = 8.0
+    if use_bins:
+        span = float(
+            max(
+                sub_coords[:, 0].max() - sub_coords[:, 0].min(),
+                sub_coords[:, 1].max() - sub_coords[:, 1].min(),
+                4.0,
+            )
+        )
+        pitch = max(span / max(np.sqrt(sub_coords.shape[0]), 1.0), 2.0)
+        buckets = _bin_buckets(sub_coords, pitch)
     for x, y, cur in zip(xs, ys, cell_i):
         c = float(cur)
         if c == 0.0 or not np.isfinite(c):
             continue
-        d2 = (sub_coords[:, 0] - float(x)) ** 2 + (sub_coords[:, 1] - float(y)) ** 2
+        xf, yf = float(x), float(y)
+        if buckets is not None:
+            local = _bucket_hits(buckets, xf, yf, pitch, rings=3)
+            if not local:
+                local = list(range(int(sub_coords.shape[0])))
+            loc = np.asarray(local, dtype=np.int64)
+            d2_local = (sub_coords[loc, 0] - xf) ** 2 + (sub_coords[loc, 1] - yf) ** 2
+            k_use = min(k_soft, int(d2_local.size))
+            if k_use <= 1:
+                jsub = int(loc[int(np.argmin(d2_local))])
+                out.append(([int(subset[jsub])], [1.0], c))
+            else:
+                top = np.argpartition(d2_local, k_use - 1)[:k_use]
+                w = 1.0 / np.maximum(np.sqrt(d2_local[top]), 1e-6)
+                weights = w / float(np.sum(w))
+                js = [int(subset[int(loc[int(t)])]) for t in top]
+                ws = [float(wj) for wj in weights]
+                out.append((js, ws, c))
+            continue
+        d2 = (sub_coords[:, 0] - xf) ** 2 + (sub_coords[:, 1] - yf) ** 2
         k_use = min(k_soft, int(d2.size))
         if k_use <= 1:
             jsub = int(np.argmin(d2))
