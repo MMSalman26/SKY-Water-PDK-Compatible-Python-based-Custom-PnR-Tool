@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
 
+from pnr_tool.algorithms.rows import row_orientation, snap_down, snap_up
 from pnr_tool.design.object import DesignObject
 
 
@@ -17,7 +18,7 @@ def insert_taps(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
 
     place_cfg = config.get("placement", {})
     row_h = float(place_cfg.get("row_height_um", design.tech.get("site_height_um", 2.72)))
-    spacing = float(place_cfg.get("cell_spacing_um", 0.01))
+    spacing = float(place_cfg.get("cell_spacing_um", 0.0))
     minx, miny, maxx, maxy = (float(v) for v in design.die_area)
     rows = max(1, int(round((maxy - miny) / row_h)))
 
@@ -29,6 +30,7 @@ def insert_taps(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
     _ensure_physical_lib(lib, [tap_name], row_h, design.tech)
     tap_w = float(lib.get(tap_name, {}).get("width", 0.46))
     occupied = _row_occupancy(design, lib, rows, minx, miny, row_h, spacing)
+    site = float(design.tech.get("site_width_um", 0.46))
 
     taps = 0
     tap_id = 0
@@ -36,21 +38,31 @@ def insert_taps(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
         y = miny + r * row_h
         if tap_name not in lib or pitch <= 0:
             continue
-        x = minx
-        while x + tap_w <= maxx + 1e-9:
-            if _fits(occupied[r], x, tap_w):
-                _place_physical(
-                    design, f"TAP_{tap_id}", tap_name, x, y, tap_w, row_h, physical="tap"
-                )
-                occupied[r] = _merge_intervals(occupied[r] + [(x, x + tap_w + spacing)])
-                taps += 1
-                tap_id += 1
-            x += pitch
+        x_nom = minx
+        while x_nom + tap_w <= maxx + 1e-9:
+            # Snap to the site grid; if that site is taken, try the nearest
+            # free sites within a few sites either side (tapcell behaviour).
+            base = snap_down(x_nom, minx, site)
+            for k in (0, 1, -1, 2, -2, 3, -3, 4, -4):
+                x = base + k * site
+                if x < minx - 1e-9 or x + tap_w > maxx + 1e-9:
+                    continue
+                if _fits(occupied[r], x, tap_w):
+                    _place_physical(
+                        design, f"TAP_{tap_id}", tap_name, x, y, tap_w, row_h,
+                        physical="tap", orientation=row_orientation(r),
+                    )
+                    occupied[r] = _merge_intervals(occupied[r] + [(x, x + tap_w + spacing)])
+                    taps += 1
+                    tap_id += 1
+                    break
+            x_nom += pitch
         if endcap:
-            for ex in (minx, max(minx, maxx - tap_w)):
+            for ex in (minx, max(minx, snap_down(maxx - tap_w, minx, site))):
                 if _fits(occupied[r], ex, tap_w):
                     _place_physical(
-                        design, f"TAP_{tap_id}", tap_name, ex, y, tap_w, row_h, physical="tap"
+                        design, f"TAP_{tap_id}", tap_name, ex, y, tap_w, row_h,
+                        physical="tap", orientation=row_orientation(r),
                     )
                     occupied[r] = _merge_intervals(occupied[r] + [(ex, ex + tap_w + spacing)])
                     taps += 1
@@ -74,7 +86,7 @@ def insert_decaps(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any
 
     place_cfg = config.get("placement", {})
     row_h = float(place_cfg.get("row_height_um", design.tech.get("site_height_um", 2.72)))
-    spacing = float(place_cfg.get("cell_spacing_um", 0.01))
+    spacing = float(place_cfg.get("cell_spacing_um", 0.0))
     minx, miny, maxx, maxy = (float(v) for v in design.die_area)
     rows = max(1, int(round((maxy - miny) / row_h)))
 
@@ -100,6 +112,7 @@ def insert_decaps(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any
     decap_opts.sort(key=lambda t: -t[1])
 
     occupied = _row_occupancy(design, lib, rows, minx, miny, row_h, spacing)
+    site = float(design.tech.get("site_width_um", 0.46))
     decaps = 0
     phy_id = 0
 
@@ -112,7 +125,7 @@ def insert_decaps(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any
         for g0, g1 in gaps:
             if used >= budget - 1e-9:
                 break
-            cursor = g0
+            cursor = snap_up(g0, minx, site)
             while cursor + 0.4 <= g1 + 1e-9 and used < budget:
                 rem = g1 - cursor
                 placed = False
@@ -127,13 +140,14 @@ def insert_decaps(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any
                             cw,
                             row_h,
                             physical="decap",
+                            orientation=row_orientation(r),
                         )
                         phy_id += 1
                         decaps += 1
                         occupied[r] = _merge_intervals(
                             occupied[r] + [(cursor, cursor + cw + spacing)]
                         )
-                        cursor += cw + spacing
+                        cursor = snap_up(cursor + cw + spacing, minx, site)
                         used += cw
                         placed = True
                         break
@@ -224,6 +238,7 @@ def _place_physical(
     width: float,
     height: float,
     physical: str,
+    orientation: str = "N",
 ) -> None:
     design.cells[name] = {
         "cell_type": cell_type,
@@ -233,7 +248,7 @@ def _place_physical(
     design.instances[name] = {
         "x": float(x),
         "y": float(y),
-        "orientation": "N",
+        "orientation": orientation,
         "is_fixed": True,
         "width": float(width),
         "height": float(height),

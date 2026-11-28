@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import heapq
+import math
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from pnr_tool.algorithms.base import RoutingAlgorithm
 from pnr_tool.algorithms.detail_route import add_pin_stubs
 from pnr_tool.algorithms.floorplan import assign_port_positions
-from pnr_tool.algorithms.pins import instance_pin_xy, power_blocked_grid_edges
+from pnr_tool.algorithms.pins import instance_pin_xy
 from pnr_tool.design.object import DesignObject
 
 GridPos = Tuple[int, int]
@@ -39,6 +40,18 @@ def _direction_layers(
 
 
 class GlobalRouter(RoutingAlgorithm):
+    """Global router on a gcell grid with per-layer track capacity.
+
+    1. Capacity: each gcell edge holds ``floor(gcell / layer pitch)`` tracks per
+       preferred-direction layer (scaled by ``layer_capacity_scale``), minus the
+       tracks that power rings, straps and follow-pin rails cover on that layer.
+    2. Pattern pass (L / Z shapes, least overflow), then PathFinder-style
+       rip-up and maze reroute of nets on overflowed edges.
+    3. Layer assignment per run, then track assignment: every run gets its own
+       track inside its gcell, so two nets only overlap when an edge is
+       genuinely over capacity.
+    """
+
     def execute(self, design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
         rcfg = config.get("routing", {})
         pitch = float(rcfg.get("grid_pitch_um", 2.0))
@@ -47,6 +60,7 @@ class GlobalRouter(RoutingAlgorithm):
         pattern_routing = bool(rcfg.get("pattern_routing", True))
         overflow_passes = max(0, int(rcfg.get("overflow_passes", 3)))
         history_cost = float(rcfg.get("history_cost", 0.5))
+        track_assign = bool(rcfg.get("track_assignment", True))
         h_layers = _direction_layers(
             design, rcfg, "horizontal_layers", "horizontal_layer", "horizontal"
         )
@@ -78,15 +92,18 @@ class GlobalRouter(RoutingAlgorithm):
         hist_h = [0.0] * n_h
         hist_v = [0.0] * n_v
 
-        blocked_h: set = set()
-        blocked_v: set = set()
-        if rcfg.get("avoid_power", True) and design.power_grid:
-            blocked_h, blocked_v = power_blocked_grid_edges(design, pitch, gw, gh, gh_edges)
+        cap_h_layer, cap_v_layer = _layer_capacities(
+            design, rcfg, pitch, gw, gh, gh_edges, h_layers, v_layers,
+            avoid_power=bool(rcfg.get("avoid_power", True)),
+        )
+        cap_h = [sum(c[e] for c in cap_h_layer) for e in range(n_h)]
+        cap_v = [sum(c[e] for c in cap_v_layer) for e in range(n_v)]
 
         routing: Dict[str, Any] = {}
         meta_flags: List[str] = []
-        # Remember which nets used which edges for rip-up
-        net_edges: Dict[str, Tuple[List[Tuple[bool, int]], List[GridPos]]] = {}
+        # net -> [(edges, runs-with-layer)] per 2-pin connection, for rip-up and tracks
+        net_conns: Dict[str, List[Tuple[List[Tuple[bool, int, int]], List[Tuple[GridPos, GridPos, bool, int]]]]] = {}
+        net_terms: Dict[str, List[GridPos]] = {}
 
         # Prefer short 2-pin nets first (FastRoute-style easy nets before hard).
         ordered_nets: List[Tuple[int, float, str, List[GridPos]]] = []
@@ -100,167 +117,134 @@ class GlobalRouter(RoutingAlgorithm):
             ordered_nets.append((len(terminals), span, net, terminals))
         ordered_nets.sort(key=lambda item: (item[0], item[1], item[2]))
 
-        cap_h = len(h_layers)
-        cap_v = len(v_layers)
+        grid_args = (gw, gh, gh_edges)
 
-        # --- Pass 1: FastRoute-style pattern routing (L / Z) ---
-        for _npins, _span, net, terminals in ordered_nets:
-            segs: List[dict] = []
-            all_edges: List[Tuple[bool, int]] = []
-            source = terminals[0]
-            full_path: List[GridPos] = [source]
-            for sink in terminals[1:]:
-                path: Optional[List[GridPos]] = None
-                if pattern_routing:
-                    path = self._pattern_route(
-                        source,
-                        sink,
-                        blocked_h,
-                        blocked_v,
-                        gw,
-                        gh,
-                        gh_edges,
-                        total_h,
-                        total_v,
-                    )
-                if path is None:
-                    path = self._route_one(
-                        source,
-                        sink,
-                        gw,
-                        gh,
-                        gh_edges,
-                        total_h,
-                        total_v,
-                        cap_h,
-                        cap_v,
-                        step_budget,
-                        weight,
-                        blocked_h,
-                        blocked_v,
-                        hist_h,
-                        hist_v,
-                    )
-                if path is None:
-                    path = self._manhattan(source, sink)
-                    meta_flags.append(net)
-                committed, edges = _commit_path(
-                    path,
-                    to_um,
-                    gh,
-                    gh_edges,
-                    h_layers,
-                    v_layers,
-                    occ_h,
-                    occ_v,
-                    total_h,
-                    total_v,
+        def route_pair(src: GridPos, dst: GridPos, w: float, use_pattern: bool) -> Tuple[List[GridPos], bool]:
+            path: Optional[List[GridPos]] = None
+            if use_pattern:
+                path = self._pattern_route(
+                    src, dst, gw, gh, gh_edges, total_h, total_v, cap_h, cap_v, w
                 )
-                for s in committed:
-                    s["role"] = "global"
-                segs.extend(committed)
-                all_edges.extend(edges)
-                full_path.extend(path[1:])
+                if path is not None and _path_overflow(path, total_h, total_v, cap_h, cap_v, gh, gh_edges) == 0:
+                    return path, False
+                pattern_path = path
+            else:
+                pattern_path = None
+            maze = self._route_one(
+                src, dst, gw, gh, gh_edges, total_h, total_v, cap_h, cap_v,
+                step_budget, w, hist_h, hist_v,
+            )
+            if maze is not None:
+                return maze, False
+            # Search budget ran out: keep the least-overflow pattern shape (still
+            # congestion-aware) rather than a blind Manhattan line.
+            if pattern_path is None:
+                pattern_path = self._pattern_route(
+                    src, dst, gw, gh, gh_edges, total_h, total_v, cap_h, cap_v, w
+                )
+            return (pattern_path or self._manhattan(src, dst)), True
+
+        def route_net(net: str, terminals: List[GridPos], w: float, use_pattern: bool) -> bool:
+            conns = []
+            fallback = False
+            source = terminals[0]
+            for sink in terminals[1:]:
+                path, fb = route_pair(source, sink, w, use_pattern)
+                fallback = fallback or fb
+                conns.append(
+                    _commit_path(
+                        path, gh, gh_edges, occ_h, occ_v, total_h, total_v,
+                        cap_h_layer, cap_v_layer,
+                    )
+                )
                 source = sink
-            routing[net] = segs
-            net_edges[net] = (all_edges, terminals)
+            net_conns[net] = conns
+            return fallback
+
+        # --- Pass 1: pattern routing (L / Z), maze where the pattern overflows ---
+        for _npins, _span, net, terminals in ordered_nets:
+            net_terms[net] = terminals
+            if route_net(net, terminals, weight, pattern_routing):
+                meta_flags.append(net)
 
         # --- Overflow repair: rip-up & maze-reroute congested nets ---
+        passes_run = 0
         for _pass in range(overflow_passes):
-            overflow_h = {e for e, u in enumerate(total_h) if u > cap_h}
-            overflow_v = {e for e, u in enumerate(total_v) if u > cap_v}
+            overflow_h = {e for e in range(n_h) if total_h[e] > cap_h[e]}
+            overflow_v = {e for e in range(n_v) if total_v[e] > cap_v[e]}
             if not overflow_h and not overflow_v:
                 break
-            victims = [
-                net
-                for net, (edges, _terms) in net_edges.items()
-                if any((h and eid in overflow_h) or ((not h) and eid in overflow_v) for h, eid in edges)
-            ]
-            # Rip up longest victims first
-            victims.sort(key=lambda n: -len(net_edges[n][0]))
-            for net in victims[: max(1, len(victims) // 2 + 1)]:
-                edges, terminals = net_edges[net]
-                _rip_edges(edges, occ_h, occ_v, total_h, total_v)
-                segs = []
-                all_edges: List[Tuple[bool, int]] = []
-                source = terminals[0]
-                used_fallback = False
-                for sink in terminals[1:]:
-                    path = self._route_one(
-                        source,
-                        sink,
-                        gw,
-                        gh,
-                        gh_edges,
-                        total_h,
-                        total_v,
-                        cap_h,
-                        cap_v,
-                        step_budget,
-                        weight * 1.5,
-                        blocked_h,
-                        blocked_v,
-                        hist_h,
-                        hist_v,
-                    )
-                    if path is None:
-                        path = self._manhattan(source, sink)
-                        used_fallback = True
-                    committed, new_edges = _commit_path(
-                        path,
-                        to_um,
-                        gh,
-                        gh_edges,
-                        h_layers,
-                        v_layers,
-                        occ_h,
-                        occ_v,
-                        total_h,
-                        total_v,
-                    )
-                    for s in committed:
-                        s["role"] = "global"
-                    segs.extend(committed)
-                    all_edges.extend(new_edges)
-                    source = sink
-                routing[net] = segs
-                net_edges[net] = (all_edges, terminals)
-                if used_fallback and net not in meta_flags:
-                    meta_flags.append(net)
+            passes_run += 1
             if history_cost > 0:
-                for eid, used in enumerate(total_h):
-                    if used > cap_h:
-                        hist_h[eid] += history_cost
-                for eid, used in enumerate(total_v):
-                    if used > cap_v:
-                        hist_v[eid] += history_cost
+                for e in overflow_h:
+                    hist_h[e] += history_cost
+                for e in overflow_v:
+                    hist_v[e] += history_cost
+            victims = []
+            for net, conns in net_conns.items():
+                n_over = sum(
+                    1
+                    for edges, _runs in conns
+                    for h, eid, _l in edges
+                    if (h and eid in overflow_h) or ((not h) and eid in overflow_v)
+                )
+                if n_over:
+                    victims.append((n_over, net))
+            victims.sort(key=lambda t: (-t[0], t[1]))
+            for _n, net in victims[: max(1, len(victims) // 2 + 1)]:
+                for edges, _runs in net_conns[net]:
+                    _rip_edges(edges, occ_h, occ_v, total_h, total_v)
+                if route_net(net, net_terms[net], weight * 1.5, False) and net not in meta_flags:
+                    meta_flags.append(net)
 
-        routing = add_pin_stubs(design, routing, config)
+        for net, conns in net_conns.items():
+            routing[net] = _runs_to_segments(
+                [runs for _e, runs in conns], to_um, h_layers, v_layers
+            )
+        if track_assign:
+            routing = _assign_tracks(
+                routing, net_conns, design, to_um, pitch, h_layers, v_layers, minx, miny
+            )
+        for segs in routing.values():
+            for seg in segs:
+                seg.setdefault("role", "global")
+
+        routing = add_pin_stubs(design, routing, config, join_radius_um=2.0 * pitch)
         design.meta["routing_fallbacks"] = meta_flags
-        design.meta["routing_overflow_h"] = sum(1 for u in total_h if u > cap_h)
-        design.meta["routing_overflow_v"] = sum(1 for u in total_v if u > cap_v)
+        design.meta["routing_overflow_h"] = sum(1 for e in range(n_h) if total_h[e] > cap_h[e])
+        design.meta["routing_overflow_v"] = sum(1 for e in range(n_v) if total_v[e] > cap_v[e])
+        design.meta["routing_overflow_total"] = int(
+            sum(max(0, total_h[e] - cap_h[e]) for e in range(n_h))
+            + sum(max(0, total_v[e] - cap_v[e]) for e in range(n_v))
+        )
+        design.meta["routing_repair_passes"] = passes_run
+        design.meta["routing_capacity"] = {
+            "h_layers": {name: _median(c) for name, c in zip(h_layers, cap_h_layer)},
+            "v_layers": {name: _median(c) for name, c in zip(v_layers, cap_v_layer)},
+            "gcell_um": pitch,
+        }
         return routing
 
     @staticmethod
     def _pattern_route(
         src: GridPos,
         dst: GridPos,
-        blocked_h: Set[int],
-        blocked_v: Set[int],
         gw: int,
         gh: int,
         gh_edges: int,
-        total_h: Optional[Sequence[int]] = None,
-        total_v: Optional[Sequence[int]] = None,
+        total_h: Sequence[int],
+        total_v: Sequence[int],
+        cap_h: Sequence[int],
+        cap_v: Sequence[int],
+        weight: float = 4.0,
     ) -> Optional[List[GridPos]]:
-        """Try L-shape then Z-shape patterns; keep the least congested clear one."""
+        """Try L-shapes then Z-shapes; keep the one with least overflow, then usage."""
         if src == dst:
             return [src]
         candidates = [
             _l_path(src, dst, bend_h_first=True),
             _l_path(src, dst, bend_h_first=False),
         ]
-        # Z / U via midpoints + offset bends for PDN dodge
         mx = (src[0] + dst[0]) // 2
         my = (src[1] + dst[1]) // 2
         candidates.append(_via_point_path(src, (mx, src[1]), (mx, dst[1]), dst))
@@ -278,9 +262,8 @@ class GlobalRouter(RoutingAlgorithm):
         for path in candidates:
             if not path or any(x < 0 or y < 0 or x >= gw or y >= gh for x, y in path):
                 continue
-            if not _path_clear(path, blocked_h, blocked_v, gh, gh_edges):
-                continue
-            cost = _path_usage(path, total_h, total_v, gh, gh_edges)
+            over = _path_overflow(path, total_h, total_v, cap_h, cap_v, gh, gh_edges)
+            cost = weight * over * 10.0 + _path_usage(path, total_h, total_v, gh, gh_edges) * 0.01 + len(path)
             if cost < best_cost:
                 best = path
                 best_cost = cost
@@ -342,19 +325,16 @@ class GlobalRouter(RoutingAlgorithm):
         gh_edges: int,
         total_h: Sequence[int],
         total_v: Sequence[int],
-        cap_h: int,
-        cap_v: int,
+        cap_h: Sequence[int],
+        cap_v: Sequence[int],
         budget: int,
         weight: float,
-        blocked_h: Optional[set] = None,
-        blocked_v: Optional[set] = None,
         hist_h: Optional[Sequence[float]] = None,
         hist_v: Optional[Sequence[float]] = None,
     ) -> Optional[List[GridPos]]:
+        """A* maze route; edges at or over capacity cost ``weight`` per extra net."""
         if src == dst:
             return [src]
-        blocked_h = blocked_h or set()
-        blocked_v = blocked_v or set()
         gx_goal, gy_goal = dst
         pq: List[Tuple[float, float, GridPos]] = [
             (float(abs(src[0] - gx_goal) + abs(src[1] - gy_goal)), 0.0, src)
@@ -380,33 +360,17 @@ class GlobalRouter(RoutingAlgorithm):
                     continue
                 if dy == 0:
                     eid = min(x, nx) * gh + y
-                    if eid in blocked_h:
-                        continue
                     used = total_h[eid]
-                    cap = cap_h
+                    cap = cap_h[eid]
+                    hist = float(hist_h[eid]) if hist_h is not None else 0.0
                 else:
                     eid = x * gh_edges + min(y, ny)
-                    if eid in blocked_v:
-                        continue
                     used = total_v[eid]
-                    cap = cap_v
+                    cap = cap_v[eid]
+                    hist = float(hist_v[eid]) if hist_v is not None else 0.0
                 over = used - cap + 1
-                # Soft PDN proximity: edges adjacent to blocked keep higher cost
-                soft = 0.0
-                if dy == 0 and (
-                    (eid - 1) in blocked_h or (eid + 1) in blocked_h or eid in blocked_h
-                ):
-                    soft = weight * 0.35
-                elif dy != 0 and (
-                    (eid - 1) in blocked_v or (eid + 1) in blocked_v or eid in blocked_v
-                ):
-                    soft = weight * 0.35
-                hist = 0.0
-                if dy == 0 and hist_h is not None and eid < len(hist_h):
-                    hist = float(hist_h[eid])
-                elif dy != 0 and hist_v is not None and eid < len(hist_v):
-                    hist = float(hist_v[eid])
-                ncost = cost + 1.0 + 0.08 * used + soft + hist + (weight * over if over > 0 else 0.0)
+                util = used / cap if cap > 0 else 1.0
+                ncost = cost + 1.0 + 0.5 * util + hist + (weight * over if over > 0 else 0.0)
                 nb = (nx, ny)
                 if ncost < best.get(nb, 1e30):
                     best[nb] = ncost
@@ -462,27 +426,6 @@ def _via_point_path(a: GridPos, b: GridPos, c: GridPos, d: GridPos) -> List[Grid
     return path
 
 
-def _path_clear(
-    path: List[GridPos],
-    blocked_h: Set[int],
-    blocked_v: Set[int],
-    gh: int,
-    gh_edges: int,
-) -> bool:
-    for i in range(len(path) - 1):
-        x0, y0 = path[i]
-        x1, y1 = path[i + 1]
-        if y0 == y1:
-            eid = min(x0, x1) * gh + y0
-            if eid in blocked_h:
-                return False
-        else:
-            eid = x0 * gh_edges + min(y0, y1)
-            if eid in blocked_v:
-                return False
-    return True
-
-
 def _path_usage(
     path: List[GridPos],
     total_h: Optional[Sequence[int]],
@@ -508,29 +451,174 @@ def _path_usage(
     return cost
 
 
-def _path_usage(
+def _path_overflow(
     path: List[GridPos],
-    total_h: Optional[Sequence[int]],
-    total_v: Optional[Sequence[int]],
+    total_h: Sequence[int],
+    total_v: Sequence[int],
+    cap_h: Sequence[int],
+    cap_v: Sequence[int],
     gh: int,
     gh_edges: int,
-) -> float:
-    """Sum of present occupancy along a pattern. Lower is the preferred L/Z."""
-    if total_h is None or total_v is None:
-        return 0.0
-    cost = 0.0
+) -> int:
+    """Nets this path would add above capacity (0 = fits everywhere)."""
+    over = 0
     for i in range(len(path) - 1):
         x0, y0 = path[i]
         x1, y1 = path[i + 1]
         if y0 == y1:
             eid = min(x0, x1) * gh + y0
-            if 0 <= eid < len(total_h):
-                cost += float(total_h[eid])
+            if total_h[eid] + 1 > cap_h[eid]:
+                over += 1
         else:
             eid = x0 * gh_edges + min(y0, y1)
-            if 0 <= eid < len(total_v):
-                cost += float(total_v[eid])
-    return cost
+            if total_v[eid] + 1 > cap_v[eid]:
+                over += 1
+    return over
+
+
+def _median(values: Sequence[int]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return float(ordered[len(ordered) // 2])
+
+
+def _tracks_in_band(lo: float, hi: float, offset: float, lp: float) -> int:
+    """Number of tracks ``offset + k*lp`` with lo <= t < hi."""
+    if hi <= lo or lp <= 0:
+        return 0
+    k0 = math.ceil((lo - offset) / lp - 1e-9)
+    k1 = math.ceil((hi - offset) / lp - 1e-9)
+    return max(0, k1 - k0)
+
+
+def _track_coords(lo: float, hi: float, offset: float, lp: float) -> List[float]:
+    if hi <= lo or lp <= 0:
+        return []
+    k0 = math.ceil((lo - offset) / lp - 1e-9)
+    out = []
+    t = offset + k0 * lp
+    while t < hi - 1e-9:
+        out.append(t)
+        t += lp
+    return out
+
+
+def _layer_geom(design: DesignObject, layer: str) -> Tuple[float, float, float]:
+    info = (design.tech.get("layers") or {}).get(layer) or {}
+    lp = float(info.get("pitch_um") or 0.46)
+    off = float(info.get("offset_um", lp / 2.0))
+    sp = float(info.get("min_spacing_um") or 0.14)
+    return lp, off, sp
+
+
+def _layer_capacities(
+    design: DesignObject,
+    rcfg: Dict[str, Any],
+    pitch: float,
+    gw: int,
+    gh: int,
+    gh_edges: int,
+    h_layers: List[str],
+    v_layers: List[str],
+    avoid_power: bool = True,
+) -> Tuple[List[List[int]], List[List[int]]]:
+    """Tracks per gcell edge per layer, after power-grid blockage."""
+    minx, miny, maxx, maxy = (float(v) for v in design.die_area)
+    die_w, die_h = maxx - minx, maxy - miny
+    scale_cfg = rcfg.get("layer_capacity_scale") or {}
+    n_h = max(gw - 1, 1) * gh
+    n_v = gw * gh_edges
+
+    def band(g: int, length: float) -> Tuple[float, float]:
+        return g * pitch, min((g + 1) * pitch, max(length, pitch))
+
+    cap_h: List[List[int]] = []
+    for layer in h_layers:
+        lp, off, _sp = _layer_geom(design, layer)
+        scale = float(scale_cfg.get(layer, 1.0))
+        per_row = [int(_tracks_in_band(*band(gy, die_h), off, lp) * scale) for gy in range(gh)]
+        cap = [0] * n_h
+        for gx in range(max(gw - 1, 1)):
+            base = gx * gh
+            for gy in range(gh):
+                cap[base + gy] = per_row[gy]
+        cap_h.append(cap)
+    cap_v: List[List[int]] = []
+    for layer in v_layers:
+        lp, off, _sp = _layer_geom(design, layer)
+        scale = float(scale_cfg.get(layer, 1.0))
+        per_col = [int(_tracks_in_band(*band(gx, die_w), off, lp) * scale) for gx in range(gw)]
+        cap = [0] * n_v
+        for gx in range(gw):
+            base = gx * gh_edges
+            for gy in range(gh_edges):
+                cap[base + gy] = per_col[gx]
+        cap_v.append(cap)
+
+    if not avoid_power or not design.power_grid:
+        return cap_h, cap_v
+
+    h_idx = {name: i for i, name in enumerate(h_layers)}
+    v_idx = {name: i for i, name in enumerate(v_layers)}
+    for seg in (design.power_grid or {}).get("segments") or []:
+        try:
+            x1, y1 = float(seg["x1"]) - minx, float(seg["y1"]) - miny
+            x2, y2 = float(seg["x2"]) - minx, float(seg["y2"]) - miny
+        except (KeyError, TypeError, ValueError):
+            continue
+        layer = str(seg.get("layer", ""))
+        w = float(seg.get("width_um") or 0.0)
+        horizontal = abs(y2 - y1) < 1e-9
+        vertical = abs(x2 - x1) < 1e-9
+        if not (horizontal or vertical):
+            continue
+        if horizontal:
+            y = y1
+            gx_lo = int(min(max(min(x1, x2) / pitch, 0), gw - 1))
+            gx_hi = int(min(max(max(x1, x2) / pitch, 0), gw - 1))
+            if layer in h_idx:
+                lp, off, sp = _layer_geom(design, layer)
+                lo, hi = y - w / 2 - sp, y + w / 2 + sp
+                for gy in range(max(0, int(lo // pitch)), min(gh - 1, int(hi // pitch)) + 1):
+                    blo, bhi = band(gy, die_h)
+                    nb = _tracks_in_band(max(lo, blo), min(hi, bhi), off, lp)
+                    if nb <= 0:
+                        continue
+                    cap = cap_h[h_idx[layer]]
+                    for gx in range(gx_lo, max(gx_hi, gx_lo + 1)):
+                        if gx < gw - 1:
+                            e = gx * gh + gy
+                            cap[e] = max(0, cap[e] - nb)
+            elif layer in v_idx:
+                # A horizontal shape on a vertical layer cuts every track it crosses.
+                gy_e = int(min(max(y // pitch, 0), gh_edges - 1))
+                cap = cap_v[v_idx[layer]]
+                for gx in range(gx_lo, gx_hi + 1):
+                    cap[gx * gh_edges + gy_e] = 0
+        else:
+            x = x1
+            gy_lo = int(min(max(min(y1, y2) / pitch, 0), gh - 1))
+            gy_hi = int(min(max(max(y1, y2) / pitch, 0), gh - 1))
+            if layer in v_idx:
+                lp, off, sp = _layer_geom(design, layer)
+                lo, hi = x - w / 2 - sp, x + w / 2 + sp
+                for gx in range(max(0, int(lo // pitch)), min(gw - 1, int(hi // pitch)) + 1):
+                    blo, bhi = band(gx, die_w)
+                    nb = _tracks_in_band(max(lo, blo), min(hi, bhi), off, lp)
+                    if nb <= 0:
+                        continue
+                    cap = cap_v[v_idx[layer]]
+                    for gy in range(gy_lo, max(gy_hi, gy_lo + 1)):
+                        if gy < gh_edges:
+                            e = gx * gh_edges + gy
+                            cap[e] = max(0, cap[e] - nb)
+            elif layer in h_idx:
+                gx_e = int(min(max(x // pitch, 0), max(gw - 2, 0)))
+                cap = cap_h[h_idx[layer]]
+                for gy in range(gy_lo, gy_hi + 1):
+                    cap[gx_e * gh + gy] = 0
+    return cap_h, cap_v
 
 
 def _path_runs(path: List[GridPos]) -> List[Run]:
@@ -566,60 +654,161 @@ def _run_edges(start: GridPos, end: GridPos, horizontal: bool, gh: int, gh_edges
 
 def _commit_path(
     path: List[GridPos],
-    to_um: Callable[[GridPos], Tuple[float, float]],
     gh: int,
     gh_edges: int,
-    h_layers: List[str],
-    v_layers: List[str],
     occ_h: List[List[int]],
     occ_v: List[List[int]],
     total_h: List[int],
     total_v: List[int],
-) -> Tuple[List[dict], List[Tuple[bool, int]]]:
-    segs: List[dict] = []
-    edges_out: List[Tuple[bool, int]] = []
+    cap_h_layer: List[List[int]],
+    cap_v_layer: List[List[int]],
+) -> Tuple[List[Tuple[bool, int, int]], List[Tuple[GridPos, GridPos, bool, int]]]:
+    """Add ``path`` to occupancy. Returns (edges as (horizontal, eid, layer), runs)."""
+    edges_out: List[Tuple[bool, int, int]] = []
+    runs_out: List[Tuple[GridPos, GridPos, bool, int]] = []
     for start, end, horizontal in _path_runs(path):
-        layers = h_layers if horizontal else v_layers
         per_layer = occ_h if horizontal else occ_v
+        caps = cap_h_layer if horizontal else cap_v_layer
         totals = total_h if horizontal else total_v
         edges = _run_edges(start, end, horizontal, gh, gh_edges)
-        layer_idx = _pick_free_layer(edges, per_layer)
+        layer_idx = _pick_layer(edges, per_layer, caps)
         for e in edges:
             per_layer[layer_idx][e] += 1
             totals[e] += 1
-            edges_out.append((horizontal, e))
-        x1, y1 = to_um(start)
-        x2, y2 = to_um(end)
-        segs.append({"layer": layers[layer_idx], "x1": x1, "y1": y1, "x2": x2, "y2": y2})
-    return segs, edges_out
+            edges_out.append((horizontal, e, layer_idx))
+        runs_out.append((start, end, horizontal, layer_idx))
+    return edges_out, runs_out
 
 
 def _rip_edges(
-    edges: List[Tuple[bool, int]],
+    edges: List[Tuple[bool, int, int]],
     occ_h: List[List[int]],
     occ_v: List[List[int]],
     total_h: List[int],
     total_v: List[int],
 ) -> None:
-    for horizontal, eid in edges:
+    """Remove a committed path, from the layer it was actually assigned to."""
+    for horizontal, eid, layer_idx in edges:
         per_layer = occ_h if horizontal else occ_v
         totals = total_h if horizontal else total_v
-        # Decrement the layer with the highest occupancy on this edge.
-        best = max(range(len(per_layer)), key=lambda i: per_layer[i][eid])
-        if per_layer[best][eid] > 0:
-            per_layer[best][eid] -= 1
+        if per_layer[layer_idx][eid] > 0:
+            per_layer[layer_idx][eid] -= 1
         if totals[eid] > 0:
             totals[eid] -= 1
 
 
-def _pick_free_layer(edges: List[int], per_layer: List[List[int]]) -> int:
+def _pick_layer(
+    edges: List[int], per_layer: List[List[int]], caps: List[List[int]]
+) -> int:
+    """Layer whose worst edge along the run has the most free tracks (lowest first on ties)."""
     best_idx = 0
-    best_load = None
+    best_key: Optional[Tuple[int, int]] = None
     for idx, occ in enumerate(per_layer):
-        load = max((occ[e] for e in edges), default=0)
-        if load == 0:
-            return idx
-        if best_load is None or load < best_load:
-            best_load = load
+        cap = caps[idx]
+        worst_free = min((cap[e] - occ[e] for e in edges), default=0)
+        key = (-worst_free, idx)
+        if best_key is None or key < best_key:
+            best_key = key
             best_idx = idx
     return best_idx
+
+
+def _runs_to_segments(
+    conns: List[List[Tuple[GridPos, GridPos, bool, int]]],
+    to_um: Callable[[GridPos], Tuple[float, float]],
+    h_layers: List[str],
+    v_layers: List[str],
+) -> List[dict]:
+    segs: List[dict] = []
+    for ci, runs in enumerate(conns):
+        for start, end, horizontal, layer_idx in runs:
+            x1, y1 = to_um(start)
+            x2, y2 = to_um(end)
+            layer = (h_layers if horizontal else v_layers)[layer_idx]
+            segs.append(
+                {"layer": layer, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "role": "global", "conn": ci}
+            )
+    return segs
+
+
+def _assign_tracks(
+    routing: Dict[str, List[dict]],
+    net_conns: Dict[str, Any],
+    design: DesignObject,
+    to_um: Callable[[GridPos], Tuple[float, float]],
+    pitch: float,
+    h_layers: List[str],
+    v_layers: List[str],
+    minx: float,
+    miny: float,
+) -> Dict[str, List[dict]]:
+    """Give every global run its own routing track inside its gcell.
+
+    Runs that share a layer and a gcell row (horizontal) or column (vertical)
+    are interval-coloured onto the tracks in that band. Only when more runs
+    overlap than there are tracks do two nets end up on the same track; that is
+    real overflow and DRC reports it as a short. Bends meet exactly at the
+    crossing of the two runs' tracks.
+    """
+    maxx, maxy = float(design.die_area[2]), float(design.die_area[3])
+    # (net, conn index, run index) -> track coordinate
+    coord: Dict[Tuple[str, int, int], float] = {}
+    groups: Dict[Tuple[bool, int, int], List[Tuple[int, int, str, int, int]]] = {}
+    for net, conns in net_conns.items():
+        for ci, (_edges, runs) in enumerate(conns):
+            for ri, (start, end, horizontal, layer_idx) in enumerate(runs):
+                if horizontal:
+                    line, lo, hi = start[1], min(start[0], end[0]), max(start[0], end[0])
+                else:
+                    line, lo, hi = start[0], min(start[1], end[1]), max(start[1], end[1])
+                groups.setdefault((horizontal, layer_idx, line), []).append((lo, hi, net, ci, ri))
+
+    for (horizontal, layer_idx, line), items in groups.items():
+        layer = (h_layers if horizontal else v_layers)[layer_idx]
+        lp, off, _sp = _layer_geom(design, layer)
+        origin = miny if horizontal else minx
+        limit = (maxy if horizontal else maxx) - origin
+        band_lo = line * pitch
+        band_hi = min((line + 1) * pitch, max(limit, band_lo + lp))
+        tracks = _track_coords(band_lo, band_hi, off, lp) or [band_lo]
+        items.sort(key=lambda t: (t[0], t[1], t[2]))
+        busy_until = [-1] * len(tracks)  # last gcell index occupied on each track
+        owner = [""] * len(tracks)
+        spill = 0
+        for lo, hi, net, ci, ri in items:
+            chosen = -1
+            for t in range(len(tracks)):
+                if busy_until[t] < lo or owner[t] == net:
+                    chosen = t
+                    break
+            if chosen < 0:
+                chosen = spill % len(tracks)  # over capacity: shares a track
+                spill += 1
+            busy_until[chosen] = max(busy_until[chosen], hi)
+            owner[chosen] = net
+            coord[(net, ci, ri)] = origin + tracks[chosen]
+
+    out: Dict[str, List[dict]] = {}
+    for net, conns in net_conns.items():
+        segs: List[dict] = []
+        for ci, (_edges, runs) in enumerate(conns):
+            for ri, (start, end, horizontal, layer_idx) in enumerate(runs):
+                c = coord[(net, ci, ri)]
+                s_um = to_um(start)
+                e_um = to_um(end)
+                if horizontal:
+                    xa = coord[(net, ci, ri - 1)] if ri > 0 else s_um[0]
+                    xb = coord[(net, ci, ri + 1)] if ri + 1 < len(runs) else e_um[0]
+                    seg = {"x1": xa, "y1": c, "x2": xb, "y2": c}
+                else:
+                    ya = coord[(net, ci, ri - 1)] if ri > 0 else s_um[1]
+                    yb = coord[(net, ci, ri + 1)] if ri + 1 < len(runs) else e_um[1]
+                    seg = {"x1": c, "y1": ya, "x2": c, "y2": yb}
+                seg["layer"] = (h_layers if horizontal else v_layers)[layer_idx]
+                seg["role"] = "global"
+                seg["conn"] = ci
+                segs.append(seg)
+        out[net] = segs
+    for net, segs in routing.items():
+        out.setdefault(net, segs)
+    return out

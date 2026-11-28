@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from pnr_tool.algorithms.base import ClockOptAlgorithm
 from pnr_tool.algorithms.legalize import RowLegalizer
+from pnr_tool.algorithms.rows import orientation_for_y
 from pnr_tool.design.object import DesignObject
 
 _CLOCK_PIN_NAMES = frozenset({"CLK", "CK", "CLK_N", "GCLK", "GATE"})
@@ -138,10 +139,16 @@ class HTreeClockOpt(ClockOptAlgorithm):
             float(place_cfg.get("row_height_um", design.tech.get("site_height_um", 2.72))),
             buf_h,
         )
-        spacing = float(place_cfg.get("cell_spacing_um", 0.01))
+        spacing = float(place_cfg.get("cell_spacing_um", 0.0))
         legalizer = RowLegalizer.from_instances(
-            design.instances, design.die_area, row_h, spacing=spacing
+            design.instances,
+            design.die_area,
+            row_h,
+            spacing=spacing,
+            site_width=float(design.tech.get("site_width_um", 0.46)),
         )
+        die = design.die_area
+        row_h_cts = row_h
 
         for ci, (clk, info) in enumerate(sorted(roots.items())):
             sinks = [(i, p) for i, p in info["sinks"] if i in design.instances]
@@ -200,7 +207,7 @@ class HTreeClockOpt(ClockOptAlgorithm):
                         "cell_type": buf_type,
                         "x": rx,
                         "y": ry,
-                        "orientation": "N",
+                        "orientation": orientation_for_y(ry, die[1], row_h_cts),
                         "drives": mid_net,
                         "level": level,
                     }
@@ -247,7 +254,7 @@ class HTreeClockOpt(ClockOptAlgorithm):
                         "cell_type": buf_type,
                         "x": bx,
                         "y": by,
-                        "orientation": "N",
+                        "orientation": orientation_for_y(by, die[1], row_h_cts),
                         "drives": net_out,
                         "level": level,
                     }
@@ -293,7 +300,7 @@ class HTreeClockOpt(ClockOptAlgorithm):
                         "cell_type": buf_type,
                         "x": rx,
                         "y": ry,
-                        "orientation": "N",
+                        "orientation": orientation_for_y(ry, die[1], row_h_cts),
                         "drives": mid_net,
                         "level": level,
                     }
@@ -318,6 +325,7 @@ class HTreeClockOpt(ClockOptAlgorithm):
             }
 
         design.die_area = legalizer.die_area
+        design.meta["cts_overflow_buffers"] = legalizer.overflow
         return {"new_buffers": new_buffers, "clock_nets": clock_out}
 
     @staticmethod
@@ -347,7 +355,9 @@ class HTreeClockOpt(ClockOptAlgorithm):
         design.instances[name] = {
             "x": float(x),
             "y": float(y),
-            "orientation": "N",
+            "orientation": orientation_for_y(
+                float(y), float(design.die_area[1]), float(height) or 2.72
+            ),
             "is_fixed": True,
             "width": width,
             "height": height,

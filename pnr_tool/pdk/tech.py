@@ -27,27 +27,43 @@ def load_tech(cache_dir: Path) -> Dict[str, Any]:
     return tech
 
 
+_LAYER_KEYS = (
+    "width_um",
+    "via_r_ohm",
+    "sheet_r_ohm_sq",
+    "r_per_um",
+    "c_per_um",
+    "pitch_um",
+    "offset_um",
+    "min_spacing_um",
+    "via_size_um",
+    "enclosure_um",
+)
+
+
 def _fill_builtin_rc(tech: dict) -> None:
-    """Ensure width/via R/C fields exist on older cached tech JSON."""
-    from .fetch import _builtin_sky130_tech
+    """Ensure width/via R/C fields exist on older cached tech JSON.
+
+    Caches written before ``tech_version`` 2 stored sheet resistance (ohm/sq)
+    under ``r_per_um`` and used non-sky130 pitches. Those layer values are
+    replaced from the built-in table; newer caches only get missing keys filled.
+    """
+    from .fetch import TECH_VERSION, _builtin_sky130_tech
 
     builtin = _builtin_sky130_tech()
+    stale = int(tech.get("tech_version", 1) or 1) < TECH_VERSION
     tech.setdefault("width_ref_um", builtin.get("width_ref_um", 0.14))
     layers = tech.setdefault("layers", {})
     for name, info in (builtin.get("layers") or {}).items():
         dest = layers.setdefault(name, {})
-        for key in (
-            "width_um",
-            "via_r_ohm",
-            "r_per_um",
-            "c_per_um",
-            "pitch_um",
-            "min_spacing_um",
-            "via_size_um",
-            "enclosure_um",
-        ):
+        for key in _LAYER_KEYS:
             if key in info:
-                dest.setdefault(key, info[key])
+                if stale:
+                    dest[key] = info[key]
+                else:
+                    dest.setdefault(key, info[key])
+    if stale:
+        tech["tech_version"] = TECH_VERSION
     tech.setdefault("via_size_um", builtin.get("via_size_um", 0.15))
     tech.setdefault("enclosure_um", builtin.get("enclosure_um", 0.055))
     tech.setdefault("mfg_grid_um", builtin.get("mfg_grid_um", 0.005))
@@ -62,3 +78,32 @@ def _overlay_tcl(tech: dict, text: str) -> None:
             tech.setdefault("vdd_pin", val)
         if key in ("FP_CORE_UTIL",) and val.replace(".", "", 1).isdigit():
             tech["core_util"] = float(val)
+
+
+def layer_nominal_width(tech: dict, layer: str) -> float:
+    """Default drawn width of ``layer`` in um (falls back to ``width_ref_um``)."""
+    info = (tech.get("layers") or {}).get(layer) or {}
+    w = info.get("width_um")
+    if w:
+        return float(w)
+    return float(tech.get("width_ref_um", 0.14))
+
+
+def layer_rc_per_um(tech: dict, layer: str, width_um: float | None = None) -> tuple[float, float]:
+    """Wire (R ohm/um, C F/um) for ``layer`` at ``width_um`` (default: nominal width).
+
+    ``sheet_r_ohm_sq`` wins when present (R = Rs / W). Otherwise ``r_per_um`` is
+    taken as the resistance per um at the layer's nominal width and scaled by
+    nominal/actual width. ``c_per_um`` is likewise scaled by actual/nominal width.
+    """
+    info = (tech.get("layers") or {}).get(layer) or {}
+    w_nom = layer_nominal_width(tech, layer)
+    w = float(width_um) if width_um else w_nom
+    w = max(w, 1e-9)
+    sheet = info.get("sheet_r_ohm_sq")
+    if sheet is not None:
+        r = float(sheet) / w
+    else:
+        r = float(info.get("r_per_um", 0.893)) * (w_nom / w)
+    c = float(info.get("c_per_um", 0.17e-15)) * (w / max(w_nom, 1e-9))
+    return r, c

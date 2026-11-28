@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import math
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 DieArea = Tuple[float, float, float, float]
@@ -16,7 +17,13 @@ class RowLegalizer:
     interval that was previously occupied or reserved.
     """
 
-    def __init__(self, die_area: DieArea, row_height: float, spacing: float = 0.01) -> None:
+    def __init__(
+        self,
+        die_area: DieArea,
+        row_height: float,
+        spacing: float = 0.0,
+        site_width: float = 0.46,
+    ) -> None:
         minx, miny, maxx, maxy = (float(v) for v in die_area)
         self.minx = minx
         self.miny = miny
@@ -24,6 +31,8 @@ class RowLegalizer:
         self.maxy = maxy
         self.row_height = float(row_height)
         self.spacing = float(spacing)
+        self.site = float(site_width) if site_width and site_width > 0 else 0.0
+        self.overflow = 0  # reservations that did not fit inside the die
         self.num_rows = max(1, int(round((maxy - miny) / self.row_height)))
         self._starts: Dict[int, List[float]] = {}
         self._ends: Dict[int, List[float]] = {}
@@ -40,15 +49,35 @@ class RowLegalizer:
     def row_y(self, row: int) -> float:
         return self.miny + row * self.row_height
 
+    def orientation(self, y: float) -> str:
+        """Row orientation for a legal ``y`` (N on even rows, FS on odd)."""
+        return "N" if self.row_of(y) % 2 == 0 else "FS"
+
+    def _snap_up(self, x: float) -> float:
+        if self.site <= 0:
+            return x
+        return self.minx + math.ceil((x - self.minx) / self.site - 1e-6) * self.site
+
+    def _snap_down(self, x: float) -> float:
+        if self.site <= 0:
+            return x
+        return self.minx + math.floor((x - self.minx) / self.site + 1e-6) * self.site
+
+    def _snap_near(self, x: float) -> float:
+        if self.site <= 0:
+            return x
+        return self.minx + round((x - self.minx) / self.site) * self.site
+
     @classmethod
     def from_instances(
         cls,
         instances: Mapping[str, Mapping[str, Any]],
         die_area: DieArea,
         row_height: float,
-        spacing: float = 0.01,
+        spacing: float = 0.0,
+        site_width: float = 0.46,
     ) -> "RowLegalizer":
-        legalizer = cls(die_area, row_height, spacing)
+        legalizer = cls(die_area, row_height, spacing, site_width)
         for inst in instances.values():
             width = float(inst.get("width", 0.0))
             if width <= 0:
@@ -103,22 +132,19 @@ class RowLegalizer:
         return order
 
     def _best_slot_in_row(self, row: int, width: float, target_x: float) -> Optional[float]:
+        """Closest site-aligned x in ``row`` with ``width + spacing`` free, or None."""
         need = width + self.spacing
-        tail = self._tail.get(row, self.minx)
-        if tail > self.minx:
-            tail += self.spacing
         target_x = min(max(target_x, self.minx), max(self.maxx - need, self.minx))
-        if target_x >= tail and target_x + need <= self.maxx:
-            return target_x
-
         starts = self._starts.get(row, [])
         ends = self._ends.get(row, [])
         best: Optional[float] = None
         cursor = self.minx
         for i in range(len(starts) + 1):
             gap_end = starts[i] if i < len(starts) else self.maxx
-            if gap_end - cursor >= need:
-                candidate = min(max(target_x, cursor), gap_end - need)
+            lo = self._snap_up(cursor)
+            hi = self._snap_down(gap_end - need)
+            if hi >= lo - 1e-9:
+                candidate = min(max(self._snap_near(target_x), lo), hi)
                 if best is None or abs(candidate - target_x) < abs(best - target_x):
                     best = candidate
             if best is not None and cursor - target_x >= abs(best - target_x):
@@ -128,7 +154,13 @@ class RowLegalizer:
         return best
 
     def _append_to_row(self, row: int, width: float) -> float:
+        """No legal slot anywhere: put the cell at the row tail and record overflow.
+
+        The die is never widened here; the overlap shows up in DRC and in
+        ``overflow`` so callers can report it.
+        """
         tail = self._tail.get(row, self.minx)
-        slot = tail + self.spacing if tail > self.minx else self.minx
-        self.maxx = max(self.maxx, slot + width + self.spacing)
+        slot = self._snap_up(tail + self.spacing if tail > self.minx else self.minx)
+        slot = min(slot, max(self.minx, self._snap_down(self.maxx - width)))
+        self.overflow += 1
         return slot

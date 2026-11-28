@@ -61,8 +61,11 @@ ir_drop:
 power:
   strap_pitch_um: 20.0
   ring_inset_um: 1.0
-  vdd_layer: met5
-  vss_layer: met4
+  vdd_layer: met5          # VPWR core ring
+  vss_layer: met4          # VGND core ring
+  strap_layout: interleaved  # interleaved (VPWR/VGND pairs on met4 V + met5 H) | legacy
+  vertical_strap_layer: met4
+  horizontal_strap_layer: met5
   follow_pin_layer: met1
   ring_width_um: 1.6
   strap_width_um: 0.8
@@ -89,7 +92,7 @@ placement:
   iterations: 60
   die_utilization: 0.6
   row_height_um: 2.72   # sky130_fd_sc_hd site height ~2.72 um
-  cell_spacing_um: 0.01
+  cell_spacing_um: 0.0   # sky130 HD cells abut; any gap is rounded to whole 0.46 um sites
   seed: 42
   density_bins: 24
   wirelength_weight: 1.0

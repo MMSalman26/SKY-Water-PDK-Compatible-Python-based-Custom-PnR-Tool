@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from pnr_tool.algorithms.rows import mirror_local
 from pnr_tool.design.object import DesignObject
 
 _POWER_PIN_USES = frozenset({"POWER", "GROUND"})
@@ -50,6 +51,7 @@ def instance_pin_xy(design: DesignObject, inst: str, pin: str) -> Optional[Tuple
     h = float(placed.get("height") or lib.get("height") or 2.72)
     pinfo = (lib.get("pins") or {}).get(pin, {})
     lx, ly = pin_center_local(pinfo, w, h, pin)
+    lx, ly = mirror_local(lx, ly, w, h, str(placed.get("orientation") or "N"))
     return ox + lx, oy + ly
 
 

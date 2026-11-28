@@ -6,20 +6,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from pnr_tool.design.object import DesignObject
+from pnr_tool.pdk.tech import layer_rc_per_um
 
 
 def _seg_rc(seg: dict, tech: dict) -> Tuple[float, float]:
     layers = tech.get("layers", {})
-    width_ref = float(tech.get("width_ref_um", 0.14))
     default_layer = "met2"
     x1, y1 = float(seg.get("x1", 0)), float(seg.get("y1", 0))
     x2, y2 = float(seg.get("x2", 0)), float(seg.get("y2", 0))
     length = abs(x2 - x1) + abs(y2 - y1)
     layer = str(seg.get("layer", default_layer))
-    info = layers.get(layer, layers.get(default_layer, {}))
-    width = float(seg.get("width_um") or info.get("width_um") or info.get("pitch_um") or width_ref)
-    r_per = float(info.get("r_per_um", 0.125)) * (width_ref / max(width, 1e-9))
-    c_per = float(info.get("c_per_um", 0.14e-15)) * (max(width, 1e-9) / max(width_ref, 1e-9))
+    rc_layer = layer if layer in layers else default_layer
+    r_per, c_per = layer_rc_per_um(tech, rc_layer, seg.get("width_um"))
     return r_per * length, c_per * length
 
 

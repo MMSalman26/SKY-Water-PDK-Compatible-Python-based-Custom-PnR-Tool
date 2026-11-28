@@ -25,7 +25,7 @@ def estimate_die_area(design: DesignObject, config: Dict[str, Any]) -> DieArea:
     place_cfg = config.get("placement", {})
     util = float(place_cfg.get("die_utilization", 0.6))
     row_h = float(place_cfg.get("row_height_um", design.tech.get("site_height_um", 2.72)))
-    spacing = float(place_cfg.get("cell_spacing_um", 0.01))
+    spacing = float(place_cfg.get("cell_spacing_um", 0.0))
 
     lib_cells = design.library.get("cells", {})
     total_area = 0.0

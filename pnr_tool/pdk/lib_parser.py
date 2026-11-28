@@ -145,6 +145,12 @@ def _parse_cell(cell_name: str, data: dict) -> Dict[str, Any]:
         "is_sequential": _is_seq(cell_name, data),
         "pins": pins,
     }
+    energy = _internal_energy_pj(data)
+    if energy is not None:
+        cell["internal_energy_pj"] = energy
+    clk_energy = _internal_energy_pj(data, clock_pins=True)
+    if clk_energy is not None:
+        cell["clock_energy_pj"] = clk_energy
     ip = data.get("internal_power")
     if isinstance(ip, (int, float)):
         cell["internal_power"] = float(ip)
@@ -291,3 +297,72 @@ def related_pins_for_output(cell: dict, out_pin: str) -> List[str]:
         if rp and rp not in related:
             related.append(str(rp))
     return related
+
+
+# Nominal operating point used to collapse internal-power tables to one number.
+_NOMINAL_SLEW_NS = 0.1
+_NOMINAL_LOAD_PF = 0.005
+
+
+def _table_point(table: Any, x: float, y: float) -> Optional[float]:
+    """Value of a 1-D/2-D liberty table at the index entries nearest (x, y)."""
+    if not isinstance(table, dict):
+        return None
+    vals = table.get("values")
+    if vals is None:
+        return None
+    try:
+        i1 = [float(v) for v in (table.get("index_1") or [])]
+        i2 = [float(v) for v in (table.get("index_2") or [])]
+    except (TypeError, ValueError):
+        return None
+
+    def nearest(idx: List[float], v: float) -> int:
+        return min(range(len(idx)), key=lambda k: abs(idx[k] - v)) if idx else 0
+
+    try:
+        if isinstance(vals, (int, float)):
+            return float(vals)
+        if vals and isinstance(vals[0], (list, tuple)):
+            return float(vals[nearest(i1, x)][nearest(i2, y)])
+        return float(vals[nearest(i1, x)])
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _internal_energy_pj(data: dict, clock_pins: bool = False) -> Optional[float]:
+    """Internal energy per output transition (pJ), averaged over arcs and rise/fall.
+
+    Liberty ``internal_power`` groups on output pins hold energy tables indexed
+    by input slew and output load. The value at a nominal slew/load, averaged
+    over related pins and rise/fall, is what a static current model needs.
+    """
+    samples: List[float] = []
+    for key, val in data.items():
+        if _pin_name(key) is None or not isinstance(val, dict):
+            continue
+        is_clk = val.get("clock") is True or str(val.get("clock", "")).lower() == "true"
+        if clock_pins:
+            if not is_clk:
+                continue
+        elif str(val.get("direction", "")).lower() != "output":
+            continue
+        groups = val.get("internal_power")
+        if isinstance(groups, dict):
+            groups = [groups]
+        if not isinstance(groups, list):
+            continue
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            per_arc = []
+            for k, tbl in grp.items():
+                if k.startswith("rise_power") or k.startswith("fall_power"):
+                    v = _table_point(tbl, _NOMINAL_SLEW_NS, _NOMINAL_LOAD_PF)
+                    if v is not None:
+                        per_arc.append(v)
+            if per_arc:
+                samples.append(sum(per_arc) / len(per_arc))
+    if not samples:
+        return None
+    return max(0.0, sum(samples) / len(samples))

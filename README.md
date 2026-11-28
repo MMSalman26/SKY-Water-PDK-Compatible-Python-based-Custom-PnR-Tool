@@ -415,6 +415,10 @@ Override via `--config my.yaml`. Useful keys (see `pnr_tool/config/defaults.yaml
 | `dft.clock_mixing` | `no_mix` (per clock net) or `clock_mix` |
 | `placement.die_utilization` | Floorplan density |
 | `routing.step_budget` | Maze-search cap (lower = faster, more fallbacks) |
+| `routing.layer_capacity_scale` | Per-layer track derate, e.g. `{met1: 0.7}` (default: all tracks usable) |
+| `routing.track_assignment` | Give each global run its own track inside its gcell (default `true`) |
+| `power.strap_layout` | `interleaved` (VPWR/VGND pairs on met4 vertical + met5 horizontal, default) or `legacy` |
+| `sta.false_path_reruns` | Max extra STA passes used to re-time endpoints whose worst path is a false path |
 | `report.layout_images` | Stage PNGs |
 
 ---
@@ -552,7 +556,9 @@ Algorithms here are **reimplemented in Python** from public papers and OSS tools
 
 ## Limitations
 
-- Global routing, not track-accurate detailed routing. Shorts/spacing counts are expected on dense designs; they are a congestion signal, not a GDS clean.
+- Global routing with track assignment, not a full detailed router. Remaining shorts come mostly from pin stubs (straight L-shapes from pin centres) and from gcell edges that are still over capacity; they are a congestion signal, not a GDS clean.
+- Placement is row-legal: cells sit on the 0.46 um site grid and odd rows are flipped (`FS`) so rails abut like for like.
+- Tech data: wire R is sheet resistance / width and pitches follow the sky130A tech LEF. A PDK cache written by an older version (`tech_version` < 2) is corrected automatically when loaded.
 - Static IR only (no VCD / vector / package RLC / thermal co-sim).
 - STA is dual-corner NLDM + Elmore, not CCS / SI / extracted SPEF signoff.
 - Pico DRC can take tens of minutes (width-aware geometry + OBS).

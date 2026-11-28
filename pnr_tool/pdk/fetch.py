@@ -91,6 +91,9 @@ SS_CORNER = "ss_100C_1v60"
 TT_CORNER = "tt_025C_1v80"
 TIMING_CORNERS = (FF_CORNER, SS_CORNER, TT_CORNER)
 
+# Bump when the built-in tech table changes; older cached sky130A_tech.json is refreshed.
+TECH_VERSION = 2
+
 OPENLANE_FILES = (
     "configuration/routing.tcl",
     "configuration/placement.tcl",
@@ -199,7 +202,7 @@ def fetch_pdk(
 
     # Write built-in sky130A tech JSON used by the framework (from OpenLane/open_pdks knowledge)
     tech_json = cache_dir / "sky130A_tech.json"
-    if force or not tech_json.exists():
+    if force or not tech_json.exists() or _tech_json_stale(tech_json):
         tech_json.write_text(json.dumps(_builtin_sky130_tech(), indent=2), encoding="utf-8")
         downloaded.append("sky130A_tech.json")
 
@@ -215,20 +218,36 @@ def fetch_pdk(
     return cache_dir
 
 
+def _tech_json_stale(path: Path) -> bool:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return int(data.get("tech_version", 1) or 1) < TECH_VERSION
+
+
 def _builtin_sky130_tech() -> dict:
-    """Sky130A routing/IR defaults aligned with OpenLane sky130A."""
+    """Sky130A routing/IR defaults.
+
+    Pitches, widths and spacings follow the sky130A tech LEF (OpenLane routing
+    tracks). ``sheet_r_ohm_sq`` is the sky130 sheet resistance; ``r_per_um`` and
+    ``c_per_um`` are per-um values at the nominal ``width_um`` and match
+    OpenROAD-flow-scripts ``platforms/sky130hd/setRC.tcl``. ``via_r_ohm`` is the
+    resistance of the cut *above* the layer (li1 -> mcon, met1 -> via, ...).
+    """
     return {
         "name": "sky130A",
+        "tech_version": TECH_VERSION,
         "vdd": 1.8,
         "site_height_um": 2.72,
         "site_width_um": 0.46,
         "layers": {
-            "li1": {"pitch_um": 0.46, "width_um": 0.17, "r_per_um": 12.2, "c_per_um": 0.15e-15, "direction": "horizontal", "via_r_ohm": 50.0, "via_size_um": 0.17, "enclosure_um": 0.06},
-            "met1": {"pitch_um": 0.48, "width_um": 0.14, "r_per_um": 0.125, "c_per_um": 0.15e-15, "direction": "horizontal", "min_spacing_um": 0.14, "via_r_ohm": 15.0, "via_size_um": 0.15, "enclosure_um": 0.055},
-            "met2": {"pitch_um": 0.48, "width_um": 0.14, "r_per_um": 0.125, "c_per_um": 0.14e-15, "direction": "vertical", "min_spacing_um": 0.14, "via_r_ohm": 15.0, "via_size_um": 0.15, "enclosure_um": 0.055},
-            "met3": {"pitch_um": 0.64, "width_um": 0.30, "r_per_um": 0.047, "c_per_um": 0.14e-15, "direction": "horizontal", "min_spacing_um": 0.3, "via_r_ohm": 8.0, "via_size_um": 0.20, "enclosure_um": 0.065},
-            "met4": {"pitch_um": 0.74, "width_um": 0.30, "r_per_um": 0.047, "c_per_um": 0.12e-15, "direction": "vertical", "min_spacing_um": 0.3, "via_r_ohm": 5.0, "via_size_um": 0.20, "enclosure_um": 0.065},
-            "met5": {"pitch_um": 1.6, "width_um": 1.6, "r_per_um": 0.029, "c_per_um": 0.12e-15, "direction": "horizontal", "min_spacing_um": 1.6, "via_r_ohm": 3.0, "via_size_um": 0.80, "enclosure_um": 0.16},
+            "li1": {"pitch_um": 0.46, "offset_um": 0.23, "width_um": 0.17, "sheet_r_ohm_sq": 12.2, "r_per_um": 71.76, "c_per_um": 0.150e-15, "direction": "horizontal", "min_spacing_um": 0.17, "via_r_ohm": 9.25, "via_size_um": 0.17, "enclosure_um": 0.06},
+            "met1": {"pitch_um": 0.34, "offset_um": 0.17, "width_um": 0.14, "sheet_r_ohm_sq": 0.125, "r_per_um": 0.893, "c_per_um": 0.172e-15, "direction": "horizontal", "min_spacing_um": 0.14, "via_r_ohm": 4.5, "via_size_um": 0.15, "enclosure_um": 0.055},
+            "met2": {"pitch_um": 0.46, "offset_um": 0.23, "width_um": 0.14, "sheet_r_ohm_sq": 0.125, "r_per_um": 0.893, "c_per_um": 0.136e-15, "direction": "vertical", "min_spacing_um": 0.14, "via_r_ohm": 3.41, "via_size_um": 0.15, "enclosure_um": 0.055},
+            "met3": {"pitch_um": 0.68, "offset_um": 0.34, "width_um": 0.30, "sheet_r_ohm_sq": 0.047, "r_per_um": 0.157, "c_per_um": 0.215e-15, "direction": "horizontal", "min_spacing_um": 0.30, "via_r_ohm": 3.41, "via_size_um": 0.20, "enclosure_um": 0.065},
+            "met4": {"pitch_um": 0.92, "offset_um": 0.46, "width_um": 0.30, "sheet_r_ohm_sq": 0.047, "r_per_um": 0.157, "c_per_um": 0.148e-15, "direction": "vertical", "min_spacing_um": 0.30, "via_r_ohm": 0.38, "via_size_um": 0.20, "enclosure_um": 0.065},
+            "met5": {"pitch_um": 3.40, "offset_um": 1.70, "width_um": 1.60, "sheet_r_ohm_sq": 0.0285, "r_per_um": 0.0178, "c_per_um": 0.154e-15, "direction": "horizontal", "min_spacing_um": 1.60, "via_r_ohm": 0.38, "via_size_um": 0.80, "enclosure_um": 0.16},
         },
         "width_ref_um": 0.14,
         "via_size_um": 0.15,

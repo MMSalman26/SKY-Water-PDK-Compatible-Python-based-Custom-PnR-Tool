@@ -70,6 +70,9 @@ def _merge_lef_timing(
             "pins": pins,
             "obs": list(geom.get("obs") or []),
         }
+        for key in ("internal_energy_pj", "clock_energy_pj", "internal_power", "internal_power_nw"):
+            if key in timing:
+                merged[name][key] = timing[key]
     return merged
 
 

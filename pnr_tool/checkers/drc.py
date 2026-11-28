@@ -184,8 +184,10 @@ def _orient_rect(x1: float, y1: float, x2: float, y2: float, w: float, h: float,
     pts = [(x1, y1), (x2, y2)]
 
     def xf(x: float, y: float) -> Tuple[float, float]:
-        if ori in ("S", "FS"):
+        if ori == "S":  # rotate 180
             x, y = w - x, h - y
+        elif ori == "FS":  # mirror about the X axis (flipped row)
+            y = h - y
         elif ori == "FN":
             x = w - x
         elif ori in ("W", "E", "FW", "FE"):
