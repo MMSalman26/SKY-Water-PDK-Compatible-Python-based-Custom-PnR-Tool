@@ -40,6 +40,9 @@ def plan_power(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
         role: str,
         width_um: float,
     ) -> None:
+        # never draw below the layer's minimum width (sky130 met5 is 1.6 um)
+        min_w = float(((design.tech or {}).get("layers") or {}).get(layer, {}).get("width_um") or 0.0)
+        width_um = max(float(width_um), min_w)
         segs.append(
             {
                 "net": net,

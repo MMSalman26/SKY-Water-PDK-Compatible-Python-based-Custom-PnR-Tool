@@ -9,6 +9,7 @@ import pytest
 
 from pnr_tool.algorithms.base import PlacementAlgorithm
 from pnr_tool.algorithms.loader import PluginLoadError, load_placement, load_routing, load_clock_opt
+from pnr_tool.algorithms.eplace import ElectrostaticPlacement
 from pnr_tool.algorithms.placement import ForceDirectedPlacement
 from pnr_tool.pipeline.run import run_pipeline
 
@@ -22,8 +23,10 @@ if str(ROOT) not in sys.path:
 
 def test_load_builtin_aliases():
     placer, pid = load_placement("default")
-    assert isinstance(placer, ForceDirectedPlacement)
+    assert isinstance(placer, ElectrostaticPlacement)
     assert pid == "default"
+    placer, pid = load_placement("force_directed")
+    assert isinstance(placer, ForceDirectedPlacement)
     _, cid = load_clock_opt("htree")
     assert cid == "htree"
     _, rid = load_routing("global")

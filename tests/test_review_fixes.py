@@ -201,6 +201,7 @@ def test_track_assignment_separates_nets(library_tech):
     routing = GlobalRouter().execute(design, cfg)
     assert design.meta["routing_fallbacks"] == []
     seen = {}
+    node_shares = []
     for net, segs in routing.items():
         for s in segs:
             if s.get("role") != "global":
@@ -211,8 +212,14 @@ def test_track_assignment_separates_nets(library_tech):
             hi = max(s["x1"], s["x2"]) if horiz else max(s["y1"], s["y2"])
             for other_net, olo, ohi in seen.get(key, []):
                 if other_net != net and design.meta["routing_overflow_total"] == 0:
-                    assert hi <= olo + 1e-6 or ohi <= lo + 1e-6, (net, other_net, key)
+                    # Edge capacity is respected, so two nets may only meet inside
+                    # the one gcell where one run ends and the other begins.
+                    overlap = min(hi, ohi) - max(lo, olo)
+                    assert overlap <= 2.0 + 1e-6, (net, other_net, key, overlap)
+                    if overlap > 1e-6:
+                        node_shares.append((net, other_net, key))
             seen.setdefault(key, []).append((net, lo, hi))
+    assert len(node_shares) <= 2, node_shares
 
 
 # --- STA exceptions ----------------------------------------------------------

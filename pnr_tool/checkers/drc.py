@@ -57,15 +57,23 @@ def _enclosure(tech: dict, layer: str) -> float:
     return float(info.get("enclosure_um") or tech.get("enclosure_um") or 0.055)
 
 
-def inflate_segment(seg: dict, width_um: float) -> BBox:
-    """AABB of a centerline segment inflated to ``width_um`` (tiny slab if width=0)."""
+def inflate_segment(seg: dict, width_um: float, extend: bool = False) -> BBox:
+    """AABB of a centerline segment inflated to ``width_um`` (tiny slab if width=0).
+
+    ``extend`` adds the standard DEF wire extension of half a width past each
+    end, which is how routed wires are actually drawn (and what makes a wire
+    end cover the via it lands on).
+    """
     x1, y1 = float(seg["x1"]), float(seg["y1"])
     x2, y2 = float(seg["x2"]), float(seg["y2"])
     hw = max(float(width_um) * 0.5, 1e-6)
-    if abs(y1 - y2) < 1e-9:
-        return (min(x1, x2), y1 - hw, max(x1, x2), y1 + hw)
-    if abs(x1 - x2) < 1e-9:
-        return (x1 - hw, min(y1, y2), x1 + hw, max(y1, y2))
+    ext = hw if extend else 0.0
+    if abs(y1 - y2) < 1e-9 and abs(x1 - x2) >= 1e-9:
+        return (min(x1, x2) - ext, y1 - hw, max(x1, x2) + ext, y1 + hw)
+    if abs(x1 - x2) < 1e-9 and abs(y1 - y2) >= 1e-9:
+        return (x1 - hw, min(y1, y2) - ext, x1 + hw, max(y1, y2) + ext)
+    if abs(x1 - x2) < 1e-9 and abs(y1 - y2) < 1e-9 and not extend:
+        return (x1, y1 - hw, x1, y1 + hw)
     return (min(x1, x2) - hw, min(y1, y2) - hw, max(x1, x2) + hw, max(y1, y2) + hw)
 
 
@@ -118,7 +126,7 @@ def collect_drc_geometry(
         for seg in segs:
             layer = str(seg.get("layer", "met2"))
             w = _layer_width(tech, layer, seg)
-            bbox = inflate_segment(seg, w)
+            bbox = inflate_segment(seg, w, extend=True)
             horiz = abs(float(seg["y1"]) - float(seg["y2"])) < 1e-9
             vert = abs(float(seg["x1"]) - float(seg["x2"])) < 1e-9
             wires.append(
@@ -143,13 +151,24 @@ def collect_drc_geometry(
         )
 
     vias = _infer_vias(design, tech)
+    # every cut carries its own landing pads (as LEF via definitions do)
+    wires.extend(_via_pads(vias, tech))
     obs = _instance_obs_rects(design)
     return {"wires": wires, "vias": vias, "obs": obs}
 
 
+ROUTING_STACK = ("li1", "met1", "met2", "met3", "met4", "met5")
+
+
 def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
+    """Cuts wherever a net's segment ends meet on different layers.
+
+    A jump over several layers becomes a stack of adjacent-layer cuts
+    (li1->met1->met2 ...), never a single cut between non-adjacent layers.
+    """
     vias: List[MetalRect] = []
     default_sz = float(tech.get("via_size_um") or 0.15)
+    order = {name: i for i, name in enumerate(ROUTING_STACK)}
     for net, segs in design.routing.items():
         layers_at: Dict[Point, Set[str]] = defaultdict(set)
         for seg in segs:
@@ -159,24 +178,57 @@ def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
         for (x, y), layers in layers_at.items():
             if len(layers) < 2:
                 continue
-            ordered = sorted(layers)
-            for i, la in enumerate(ordered):
-                for lb in ordered[i + 1 :]:
-                    sz = min(_via_size(tech, la), _via_size(tech, lb), default_sz)
-                    w_lim = min(_layer_width(tech, la) or sz, _layer_width(tech, lb) or sz)
-                    if w_lim > 0:
-                        sz = min(sz, w_lim)
-                    hw = max(sz * 0.5, 1e-6)
-                    vias.append(
-                        MetalRect(
-                            net=net,
-                            layer=f"via_{la}_{lb}",
-                            bbox=(x - hw, y - hw, x + hw, y + hw),
-                            width_um=sz,
-                            kind="via",
-                        )
+            known = sorted((l for l in layers if l in order), key=order.__getitem__)
+            pairs: List[Tuple[str, str]] = []
+            if len(known) >= 2:
+                lo, hi = order[known[0]], order[known[-1]]
+                pairs = [(ROUTING_STACK[i], ROUTING_STACK[i + 1]) for i in range(lo, hi)]
+            unknown = sorted(l for l in layers if l not in order)
+            for i, la in enumerate(unknown):
+                for lb in unknown[i + 1 :] + known[:1]:
+                    pairs.append((la, lb))
+            for la, lb in pairs:
+                sz = min(_via_size(tech, la), _via_size(tech, lb), default_sz)
+                w_lim = min(_layer_width(tech, la) or sz, _layer_width(tech, lb) or sz)
+                if w_lim > 0:
+                    sz = min(sz, w_lim)
+                hw = max(sz * 0.5, 1e-6)
+                vias.append(
+                    MetalRect(
+                        net=net,
+                        layer=f"via_{la}_{lb}",
+                        bbox=(x - hw, y - hw, x + hw, y + hw),
+                        width_um=sz,
+                        kind="via",
                     )
+                )
     return vias
+
+
+def _via_pads(vias: List[MetalRect], tech: dict) -> List[MetalRect]:
+    """Landing pad on both metals of every cut: cut grown by that layer's enclosure
+    (never narrower than the layer's minimum width).
+
+    Pads are real metal, so they take part in short/spacing checks and they
+    supply the enclosure the via check asks for. One pad per (net, layer,
+    location) even where a stack shares a layer between two cuts.
+    """
+    pads: Dict[Tuple[str, str, BBox], MetalRect] = {}
+    for v in vias:
+        parts = v.layer.split("_")
+        if len(parts) < 3:
+            continue
+        for layer in parts[1:3]:
+            b = v.bbox
+            half = max((b[2] - b[0]) * 0.5 + _enclosure(tech, layer), _layer_width(tech, layer) * 0.5)
+            cx, cy = (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
+            bb = (cx - half, cy - half, cx + half, cy + half)
+            key = (v.net, layer, tuple(round(c, 6) for c in bb))
+            if key not in pads:
+                pads[key] = MetalRect(
+                    net=v.net, layer=layer, bbox=bb, width_um=bb[2] - bb[0], kind="via_pad"
+                )
+    return list(pads.values())
 
 
 def _orient_rect(x1: float, y1: float, x2: float, y2: float, w: float, h: float, ori: str) -> BBox:

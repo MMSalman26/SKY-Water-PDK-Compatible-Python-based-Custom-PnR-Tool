@@ -312,7 +312,12 @@ class HTreeClockOpt(ClockOptAlgorithm):
                     assignments[mid_net] = [str(n) for n in current]
                     break
 
+            if bool(cts_cfg.get("balance", True)):
+                bal = _balance_leaf_buffers(design, assignments, buf_type)
+            else:
+                bal = {}
             clock_out[clk] = {
+                "balance": bal,
                 "root": root_name,
                 "levels": levels,
                 "sinks": assignments,
@@ -376,9 +381,11 @@ def _cluster_nodes(
     """Recursive median bipartition until each cluster has ≤ max_fanout nodes."""
 
     def centroid(group: List[Node]) -> Tuple[float, float]:
+        # centre of the bounding box: minimizes the longest buffer->sink wire,
+        # which balances wire delay inside the cluster better than the mean
         xs = [xy[s][0] for s in group]
         ys = [xy[s][1] for s in group]
-        return sum(xs) / len(xs), sum(ys) / len(ys)
+        return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
 
     def split(group: List[Node], depth: int) -> List[Dict[str, Any]]:
         if len(group) <= max_fanout or depth >= max_levels:
@@ -435,3 +442,114 @@ def _rewire_buffer_input(design: DesignObject, buf: str, in_pin: str, new_net: s
             del design.nets[old_net]
     pins[in_pin] = new_net
     _add_pin(design, new_net, buf, in_pin)
+
+
+def _clkbuf_family(design: DesignObject, buf_type: str) -> List[str]:
+    """Drive-strength variants of ``buf_type`` present in the library, weakest first."""
+    lib = design.library.get("cells", {})
+    base = buf_type.rsplit("_", 1)[0] if buf_type.rsplit("_", 1)[-1].isdigit() else buf_type
+    fam = [name for name in lib if name.rsplit("_", 1)[0] == base and name.rsplit("_", 1)[-1].isdigit()]
+    fam.sort(key=lambda n: int(n.rsplit("_", 1)[-1]))
+    return fam or [buf_type]
+
+
+def _est_clock_loads(design: DesignObject, nets: List[str]) -> Dict[str, float]:
+    """Pin caps + HPWL wire cap (pF) for clock nets before routing."""
+    from pnr_tool.checkers.sta import _pin_cap, _pin_xy
+    from pnr_tool.pdk.tech import layer_rc_per_um
+
+    _r, c_per = layer_rc_per_um(design.tech, "met2")
+    out: Dict[str, float] = {}
+    for net in nets:
+        pins = design.nets.get(net, {}).get("pins", [])
+        cap = sum(_pin_cap(design, i, p) for i, p in pins)
+        pts = [xy for xy in (_pin_xy(design, i, p) for i, p in pins) if xy is not None]
+        if len(pts) >= 2:
+            hp = (max(p[0] for p in pts) - min(p[0] for p in pts)) + (max(p[1] for p in pts) - min(p[1] for p in pts))
+            cap += c_per * hp * 1.2 * 1e12
+        out[net] = cap
+    return out
+
+
+def _balance_leaf_buffers(design: DesignObject, assignments: Dict[str, List[str]], buf_type: str) -> Dict[str, Any]:
+    """Size leaf clock buffers so every leaf's sinks see about the same arrival.
+
+    The slowest leaf (after giving it the strongest buffer) sets the target;
+    every other leaf takes the drive strength whose arrival lands closest to
+    it. Skew is estimated with the STA's propagated-clock walk on placement
+    wire estimates, before and after.
+    """
+    from pnr_tool.checkers.sta import _propagated_clock
+    from pnr_tool.pdk.lib_parser import lookup_cell_delay
+
+    fam = _clkbuf_family(design, buf_type)
+    lib = design.library.get("cells", {})
+    leaves = [
+        net for net, members in assignments.items()
+        if members and all(m in design.cells and not m.startswith("CTS_") for m in members)
+    ]
+    loads = _est_clock_loads(design, list(assignments))
+
+    def skew() -> float:
+        lat = _propagated_clock(design, loads)["lat"]
+        vals = [lat[m] for net in assignments for m in assignments[net] if m in lat]
+        return float(max(vals) - min(vals)) if vals else 0.0
+
+    before = skew()
+    if len(fam) < 2 or len(leaves) < 2:
+        return {"skew_before_ns": round(before, 4), "skew_after_ns": round(before, 4), "resized": 0}
+    lat_net = {}
+    prop = _propagated_clock(design, loads)
+    # arrival at each leaf buffer's input = arrival of its sinks minus its own stage
+    drv_of = {net: design.nets.get(net, {}).get("driver") for net in leaves}
+    options: Dict[str, List[Tuple[float, str]]] = {}
+    for net in leaves:
+        drv = drv_of[net]
+        if not drv:
+            continue
+        buf = drv[0]
+        members = assignments[net]
+        cur = design.cells[buf]["cell_type"]
+        cur_cell = lib.get(cur, {})
+        in_pin = next((p for p, i in cur_cell.get("pins", {}).items() if i.get("direction") == "input"), "A")
+        out_pin = drv[1]
+        d_cur, _ = lookup_cell_delay(cur_cell, in_pin, out_pin, 0.08, loads.get(net, 0.01), "rise")
+        sink_lat = max(prop["lat"].get(m, 0.0) for m in members)
+        base = sink_lat - d_cur
+        opts = []
+        for name in fam:
+            d, _ = lookup_cell_delay(lib.get(name, {}), in_pin, out_pin, 0.08, loads.get(net, 0.01), "rise")
+            opts.append((base + d, name))
+        options[buf] = opts
+        lat_net[buf] = sink_lat
+    if not options:
+        return {"skew_before_ns": round(before, 4), "skew_after_ns": round(before, 4), "resized": 0}
+    target = max(min(a for a, _n in opts) for opts in options.values())
+    resized = 0
+    for buf, opts in options.items():
+        best = min(opts, key=lambda t: (abs(t[0] - target), fam.index(t[1])))
+        if best[1] != design.cells[buf]["cell_type"]:
+            new = best[1]
+            w = float(lib.get(new, {}).get("width", design.instances[buf].get("width", 1.38)))
+            old_w = float(design.instances[buf].get("width", w))
+            if w <= old_w + 1e-9 or _fits(design, buf, w):
+                design.cells[buf]["cell_type"] = new
+                design.instances[buf]["width"] = w
+                resized += 1
+    after = skew()
+    return {"skew_before_ns": round(before, 4), "skew_after_ns": round(after, 4), "resized": resized}
+
+
+def _fits(design: DesignObject, buf: str, new_w: float) -> bool:
+    """Would ``buf`` widened to ``new_w`` stay clear of its row neighbours and the die?"""
+    inst = design.instances[buf]
+    x, y = float(inst["x"]), float(inst["y"])
+    if x + new_w > float(design.die_area[2]) + 1e-9:
+        return False
+    for name, other in design.instances.items():
+        if name == buf or abs(float(other["y"]) - y) > 1e-6:
+            continue
+        ox = float(other["x"])
+        if ox < x + new_w - 1e-9 and x < ox + float(other.get("width", 0.0)) - 1e-9:
+            return False
+    return True

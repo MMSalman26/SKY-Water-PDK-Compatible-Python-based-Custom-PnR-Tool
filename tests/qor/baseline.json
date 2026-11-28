@@ -1,0 +1,28 @@
+{
+  "ALU": {
+    "drc_open": 0,
+    "drc_short": 2041,
+    "drc_total": 3080,
+    "hold_wns_ps": -127.1,
+    "hpwl_um": 14377.4,
+    "placement_overflow": 0,
+    "routed_wl_um": 23479.2,
+    "routing_fallbacks": 0,
+    "routing_overflow": 0,
+    "setup_wns_ps": 1023.3,
+    "via_count": 11986
+  },
+  "medium_design": {
+    "drc_open": 0,
+    "drc_short": 3029,
+    "drc_total": 6814,
+    "hold_wns_ps": 426.0,
+    "hpwl_um": 19211.5,
+    "placement_overflow": 0,
+    "routed_wl_um": 35586.2,
+    "routing_fallbacks": 0,
+    "routing_overflow": 0,
+    "setup_wns_ps": 872.2,
+    "via_count": 26867
+  }
+}

@@ -419,8 +419,152 @@ def _timing_sense(cell: dict, related: str, out_pin: str) -> str:
     return "positive_unate"
 
 
-def _cts_timing(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
+_CLK_BUF_HINTS = ("clkbuf", "clkinv", "buf_", "inv_", "clkdlybuf", "clkdlyinv")
+
+
+def _clock_buffer_pins(design: DesignObject, inst: str) -> Optional[Tuple[str, str]]:
+    """(input pin, output pin) if ``inst`` is a single-input single-output buffer/inverter."""
+    info = design.cells.get(inst)
+    if info is None:
+        return None
+    ctype = str(info.get("cell_type", ""))
+    if not any(h in ctype for h in _CLK_BUF_HINTS):
+        return None
+    pins = design.library.get("cells", {}).get(ctype, {}).get("pins", {})
+    ins = [p for p, i in pins.items() if i.get("direction") == "input"]
+    outs = [p for p, i in pins.items() if i.get("direction") == "output"]
+    if len(ins) != 1 or len(outs) != 1:
+        return None
+    return ins[0], outs[0]
+
+
+def _net_driver(design: DesignObject, net: str) -> Optional[Tuple[str, str]]:
+    """The net's driver pin; falls back to the first output pin when drivers
+    have not been inferred yet (e.g. right after CTS rewires a net)."""
+    ninfo = design.nets.get(net, {})
+    drv = ninfo.get("driver")
+    if drv:
+        return (drv[0], drv[1])
+    lib = design.library.get("cells", {})
+    for inst, pin in ninfo.get("pins", []) or []:
+        if str(inst).startswith("PORT:"):
+            if (design.ports.get(str(inst).split(":", 1)[1]) or {}).get("direction") == "input":
+                return (inst, pin)
+            continue
+        ctype = design.cells.get(inst, {}).get("cell_type", "")
+        if (lib.get(ctype, {}).get("pins", {}).get(pin, {}) or {}).get("direction") == "output":
+            return (inst, pin)
+    return None
+
+
+def _propagated_clock(
+    design: DesignObject,
+    loads: Optional[Dict[str, float]] = None,
+    sink_delay: Optional[Dict[str, Dict[PinKey, float]]] = None,
+    sink_slew: Optional[Dict[str, Dict[PinKey, float]]] = None,
+) -> Dict[str, Any]:
+    """Per-sink clock arrival by walking the real clock network.
+
+    Every sequential clock pin is traced up through buffers/inverters to its
+    source. Arrivals then propagate down: each buffer's NLDM delay at its
+    actual input slew and output load, plus the routed (tree Elmore) wire
+    delay to each pin. Works for trees built by CTS and for buffers already
+    in the netlist, and gives the buffer path of each sink for CRPR.
+    """
+    lib_cells = design.library.get("cells", {})
+    loads = loads or {}
+    sink_delay = sink_delay or {}
+    sink_slew = sink_slew or {}
+    r_per, c_per = layer_rc_per_um(design.tech, "met2")
+
+    def wire(net: str, inst: str, pin: str, src: Optional[Point]) -> float:
+        d = (sink_delay.get(net) or {}).get((inst, pin))
+        if d is not None:
+            return float(d)
+        dst = _pin_xy(design, inst, pin)
+        if src is None or dst is None:
+            return 0.0
+        dist = abs(src[0] - dst[0]) + abs(src[1] - dst[1])
+        return 0.69 * (r_per * dist) * (c_per * dist * 0.5) * 1e9
+
+    def net_load(net: str) -> float:
+        if net in loads:
+            return float(loads[net])
+        return sum(_pin_cap(design, i, p) for i, p in design.nets.get(net, {}).get("pins", []))
+
+    # clock sinks: clock pins of launch cells
+    sinks: List[Tuple[str, str, str]] = []
+    for inst, info in design.cells.items():
+        cell = lib_cells.get(info.get("cell_type", ""), {})
+        if not _is_launch_cell(cell):
+            continue
+        cp = _clock_pin(cell)
+        net = (info.get("pins") or {}).get(cp) if cp else None
+        if net:
+            sinks.append((inst, cp, net))
+
+    arr: Dict[str, Tuple[float, float, List[str]]] = {}  # net -> (arrival, slew, buffer path)
+    node_arr: Dict[str, float] = {"__clkport__": 0.0}  # buffer -> arrival at its output
+
+    def net_arrival(net: str, depth: int = 0) -> Tuple[float, float, List[str]]:
+        if net in arr:
+            return arr[net]
+        arr[net] = (0.0, 0.05, [])  # cycle guard
+        drv = _net_driver(design, net)
+        res = (0.0, 0.05, [])
+        if drv and depth < 64:
+            inst, out_pin = drv
+            bp = _clock_buffer_pins(design, inst)
+            if bp is not None:
+                in_pin = bp[0]
+                in_net = (design.cells[inst].get("pins") or {}).get(in_pin)
+                if in_net:
+                    a_in, s_in, path = net_arrival(in_net, depth + 1)
+                    src = None
+                    d_in = _net_driver(design, in_net)
+                    if d_in:
+                        src = _pin_xy(design, d_in[0], d_in[1])
+                    a_in += wire(in_net, inst, in_pin, src)
+                    ws = (sink_slew.get(in_net) or {}).get((inst, in_pin))
+                    if ws is not None:
+                        s_in = _combine_slew(s_in, float(ws))
+                    cell = lib_cells.get(design.cells[inst]["cell_type"], {})
+                    d, so = lookup_cell_delay(cell, in_pin, out_pin, s_in, net_load(net), "rise")
+                    res = (a_in + d, so, path + [inst])
+        arr[net] = res
+        if res[2]:
+            node_arr[res[2][-1]] = res[0]
+        return res
+
+    lat: Dict[str, float] = {}
+    slew_out: Dict[str, float] = {}
+    paths: Dict[str, List[str]] = {}
+    for inst, cp, net in sinks:
+        a, s_net, path = net_arrival(net)
+        src = None
+        drv = _net_driver(design, net)
+        if drv:
+            src = _pin_xy(design, drv[0], drv[1])
+        lat[inst] = a + wire(net, inst, cp, src)
+        ws = (sink_slew.get(net) or {}).get((inst, cp))
+        slew_out[inst] = _combine_slew(s_net, float(ws)) if ws is not None else s_net
+        paths[inst] = ["__clkport__"] + path
+    return {"lat": lat, "path": paths, "slew": slew_out, "node_arr": node_arr}
+
+
+def _cts_timing(
+    design: DesignObject,
+    config: Dict[str, Any],
+    loads: Optional[Dict[str, float]] = None,
+    sink_delay: Optional[Dict[str, Dict[PinKey, float]]] = None,
+    sink_slew: Optional[Dict[str, Dict[PinKey, float]]] = None,
+) -> Dict[str, Any]:
     """CTS launch latency, slew, and root→sink buffer path (for CRPR)."""
+    sta_cfg = config.get("sta", {}) or {}
+    if not sta_cfg.get("use_cts_latency", True):
+        return {"lat": {}, "path": {}, "slew": {}}
+    if str(sta_cfg.get("clock_latency_model", "propagated")) == "propagated":
+        return _propagated_clock(design, loads, sink_delay, sink_slew)
     lat = _cts_latency_map(design, config)
     paths: Dict[str, List[str]] = {}
     slew: Dict[str, float] = {}
@@ -465,6 +609,16 @@ def _crpr_ns(
     lat_map = cts.get("lat") or {}
     lat_l = float(lat_map.get(launch or "", 0.0))
     lat_c = float(lat_map.get(capture, 0.0))
+    node_arr = cts.get("node_arr")
+    if node_arr is not None:
+        # exact: the clock arrival at the last buffer both paths share
+        if launch == capture:
+            shared = lat_c
+        elif common and launch:
+            shared = float(node_arr.get(p_c[common - 1], 0.0))
+        else:
+            shared = 0.0
+        return max(0.0, shared * max(0.0, rc_max - rc_min))
     denom = max(max(len(p_l), len(p_c)), 1)
     frac = common / denom if common else (1.0 if launch == capture else 0.35)
     shared = min(lat_l, lat_c) if launch else lat_c
@@ -689,7 +843,7 @@ def run_sta(
         }
 
     driver_nets = _driver_pin_nets(design)
-    cts = _cts_timing(design, config)
+    cts = _cts_timing(design, config, loads, sink_delay, sink_slew_map)
     clk_lat = cts.get("lat") or {}
     clk_slew = cts.get("slew") or {}
 

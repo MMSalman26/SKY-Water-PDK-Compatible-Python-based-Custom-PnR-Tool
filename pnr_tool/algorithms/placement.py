@@ -134,13 +134,29 @@ class ForceDirectedPlacement(PlacementAlgorithm):
             xs = np.clip(xs + step_x, minx, minx + die_w - widths * 0.5)
             ys = np.clip(ys + step_y, miny, miny + die_h - row_h * 0.5)
 
-        # Detailed: snap Y once, then Abacus-style pack per row.
+        # Detailed: snap Y once, then legalize per row.
         ys = np.clip(np.round((ys - miny) / row_h) * row_h + miny, miny, miny + (rows - 1) * row_h)
         site = site_width(design)
-        xs, ys = _abacus_legalize(
-            xs, ys, widths, minx, miny, die_w, die_h, row_h, spacing, rows, site
-        )
+        legalizer = str(place_cfg.get("legalizer", "spread")).lower()
         moved = 0
+        if legalizer == "abacus":
+            # displacement-minimizing: cells keep their global x, whitespace stays put
+            from pnr_tool.algorithms.abacus import abacus_legalize
+            from pnr_tool.algorithms.eplace import _swap_refine
+
+            lx, ly, n_over = abacus_legalize(xs, ys, widths, minx, miny, die_w, row_h, rows, site)
+            design.meta["placement_overflow_cells"] = int(n_over)
+            xs, ys = lx, ly
+            if refine_passes and num_nets:
+                xs, moved = _swap_refine(
+                    xs, ys, widths, member_idx, net_id, num_nets, np.zeros(0), np.zeros(0),
+                    n, refine_passes, row_h, miny,
+                )
+            refine_passes = 0
+        else:
+            xs, ys = _abacus_legalize(
+                xs, ys, widths, minx, miny, die_w, die_h, row_h, spacing, rows, site
+            )
         if refine_passes and num_nets:
             xs, ys, moved = _refine_rows(
                 xs, ys, widths, member_idx, net_id, num_nets,

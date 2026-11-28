@@ -37,10 +37,10 @@ Pure-Python, in-memory **place-and-route (PnR)** tool for **SkyWater 130 nm** (`
 | DFT | Optional scan replace + chain stitch (`python -m pnr_tool dft`; OpenROAD `dft` *ideas*) |
 | Floorplan / IO | Die estimate + port ring |
 | Power | Core ring + straps + met1 follow-pin (`pdngen`) |
-| Placement | Density + wirelength global place, Abacus-style legalize (`RePlAce` / `OpenDP`) |
+| Placement | ePlace-style electrostatic global place (WA wirelength + DCT Poisson density, Nesterov), Abacus legalize, in-row swaps (`ePlace` / `RePlAce` / `OpenDP`); the older force-directed placer stays available as `force_directed` |
 | Tap / decap | SkyWater HD tap and decap cells only (no fillers) |
-| CTS | Clustered buffered tree (`TritonCTS`) |
-| Routing | Pattern L/Z then maze repair (`FastRoute`); pin stubs from LEF |
+| CTS | Clustered buffered tree with bbox-centre buffers and leaf sizing for skew (`TritonCTS`); STA propagates clock latency through the real buffers |
+| Routing | Steiner-tree nets, pattern L/Z then maze repair, track assignment (`FastRoute`); on-track pin access with via stacks |
 | DRC | Width-aware shorts/spacing, vias, OBS, min-width, grid (Magic/KLayout *ideas*) |
 | STA | Dual-corner NLDM, tree Elmore, CRPR, SDC subset (`OpenSTA` *ideas*) |
 | IR | Static DC MNA on the planned PDN (`OpenROAD psm` / `PDNSim` *ideas*) |
@@ -111,7 +111,11 @@ pip install -e .
 
 ```bash
 python -m pytest tests -q
+python scripts/qor_baseline.py            # QoR of the reference designs vs tests/qor/baseline.json
+python scripts/qor_baseline.py --update   # after an intentional QoR change
 ```
+
+`tests/test_qor_baseline.py` fails when shorts, opens, wirelength, vias, overflow or WNS get worse than the committed baseline (with small tolerances), so every placement / routing / CTS change is measured. CI (`.github/workflows/ci.yml`) fetches the PDK, caches it and runs the whole suite on Python 3.10 and 3.12. `designs/alu/ALU.v` is git-ignored, so in CI only `medium_design` is gated.
 
 Golden fixtures do not need a PDK fetch. Skip is OK for tests that need `medium_design.v`.
 
@@ -327,7 +331,7 @@ python -m pnr_tool run --netlist tests/fixtures/golden_three_cell.v \
 
 `--placement`, `--clock-opt`, and `--routing` accept:
 
-- built-in aliases: `default`, `force_directed`, `random`, `htree`, `global`
+- built-in aliases: `default` (= `eplace`), `eplace`, `force_directed`, `random`, `htree`, `global`
 - `module.path:ClassName` on `PYTHONPATH`
 
 Checkers always read the same `DesignObject` fields, so you can replace one engine and keep DRC/STA/IR.
@@ -417,6 +421,12 @@ Override via `--config my.yaml`. Useful keys (see `pnr_tool/config/defaults.yaml
 | `routing.step_budget` | Maze-search cap (lower = faster, more fallbacks) |
 | `routing.layer_capacity_scale` | Per-layer track derate, e.g. `{met1: 0.7}` (default: all tracks usable) |
 | `routing.track_assignment` | Give each global run its own track inside its gcell (default `true`) |
+| `routing.steiner_trees` | Route multi-pin nets as growing Steiner trees that tap their own wire (default `true`; `false` = daisy chain) |
+| `routing.pin_access` | On-track pin access: li1 pin leg, via stack, met2 climb, optional met1 jog (default `true`; `false` = old off-grid L stubs) |
+| `placement.eplace.*` | Default placer: `max_iterations`, `target_overflow`, `target_density`, `bins` |
+| `placement.legalizer` | For `force_directed` only: `spread` (fill rows edge to edge, default) or `abacus` (minimum displacement) |
+| `cts.balance` | Size leaf clock buffers to even out sink arrival (default `true`) |
+| `sta.clock_latency_model` | `propagated` (walk the real clock buffers with NLDM + routed wire, default) or `legacy` |
 | `power.strap_layout` | `interleaved` (VPWR/VGND pairs on met4 vertical + met5 horizontal, default) or `legacy` |
 | `sta.false_path_reruns` | Max extra STA passes used to re-time endpoints whose worst path is a false path |
 | `report.layout_images` | Stage PNGs |
@@ -454,7 +464,11 @@ After `pip install -e .` you can also use `pnr-tool` instead of `python -m pnr_t
 
 ```bash
 python -m pytest tests -q
+python scripts/qor_baseline.py            # QoR of the reference designs vs tests/qor/baseline.json
+python scripts/qor_baseline.py --update   # after an intentional QoR change
 ```
+
+`tests/test_qor_baseline.py` fails when shorts, opens, wirelength, vias, overflow or WNS get worse than the committed baseline (with small tolerances), so every placement / routing / CTS change is measured. CI (`.github/workflows/ci.yml`) fetches the PDK, caches it and runs the whole suite on Python 3.10 and 3.12. `designs/alu/ALU.v` is git-ignored, so in CI only `medium_design` is gated.
 
 Needs the venv packages. PDK fetch is not required for golden tests. Pico elaboration test skips if the netlist is absent.
 
@@ -510,6 +524,8 @@ Algorithms here are **reimplemented in Python** from public papers and OSS tools
 | OpenROAD | https://github.com/The-OpenROAD-Project/OpenROAD | Overall PnR / `pdngen` / `psm` |
 | RePlAce | https://github.com/The-OpenROAD-Project/RePlAce | Global placement (density + WL) |
 | OpenDP | https://github.com/The-OpenROAD-Project/OpenDP | Detailed placement / Abacus row pack |
+| ePlace | https://doi.org/10.1145/2699873 | Electrostatics-based placement (Lu et al., TODAES 2015) |
+| Abacus | https://doi.org/10.1145/1353629.1353640 | Fast legalization of standard cells (Spindler et al., ISPD 2008) |
 | TritonCTS | https://github.com/The-OpenROAD-Project/OpenROAD/tree/master/src/cts | Clustered buffered CTS |
 | FastRoute | https://github.com/The-OpenROAD-Project/FastRoute | Global route, L/Z pattern, overflow |
 | OpenROAD FastRoute (grt) | https://github.com/The-OpenROAD-Project/OpenROAD/tree/master/src/grt | Pin stubs, layer directions |
@@ -556,13 +572,14 @@ Algorithms here are **reimplemented in Python** from public papers and OSS tools
 
 ## Limitations
 
-- Global routing with track assignment, not a full detailed router. Remaining shorts come mostly from pin stubs (straight L-shapes from pin centres) and from gcell edges that are still over capacity; they are a congestion signal, not a GDS clean.
-- Placement is row-legal: cells sit on the 0.46 um site grid and odd rows are flipped (`FS`) so rails abut like for like.
+- Global routing (Steiner trees, track assignment) plus greedy on-track pin access, not a full detailed router. Remaining shorts come from via pads and stubs that found no free track and from track sharing where two runs meet in one gcell; they are a congestion signal, not a GDS clean.
+- Placement is row-legal: cells sit on the 0.46 um site grid and odd rows are flipped (`FS`) so rails abut like for like. The default placer is ePlace-style (WA wirelength + spectral Poisson density, Nesterov) with Abacus legalization; it has no timing-driven net weights or routability (congestion) inflation yet.
 - Tech data: wire R is sheet resistance / width and pitches follow the sky130A tech LEF. A PDK cache written by an older version (`tech_version` < 2) is corrected automatically when loaded.
 - Static IR only (no VCD / vector / package RLC / thermal co-sim).
 - STA is dual-corner NLDM + Elmore, not CCS / SI / extracted SPEF signoff.
 - Pico DRC can take tens of minutes (width-aware geometry + OBS).
-- Headline DRC uses `pass_on` types; enclosure / min-width / offgrid are reported but may not increment that count.
+- Headline DRC uses `pass_on` types; enclosure / min-width / offgrid are reported but may not increment that count. Wires are drawn with half-width end extensions and every via gets landing pads on both metals (multi-layer jumps become stacks), so counts are stricter than in versions before this change. The legacy 2 um `short_gcell` proxy is off by default.
+- Hold: with `propagated` clock latency, input-port-to-flop paths with no SDC input delay usually show hold violations equal to the clock tree latency; set a minimum input delay in the SDC to model the external launch.
 - DFT is scan replace + stitch only (no ATPG, lockup latches, compression, JTAG, or manufacturing test signoff). Combinational netlists are unchanged.
 
 ---

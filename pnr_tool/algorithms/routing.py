@@ -144,21 +144,39 @@ class GlobalRouter(RoutingAlgorithm):
                 )
             return (pattern_path or self._manhattan(src, dst)), True
 
+        steiner = bool(rcfg.get("steiner_trees", True))
+        net_attach: Dict[str, List[Tuple[Optional[GridPos], Optional[GridPos]]]] = {}
+
         def route_net(net: str, terminals: List[GridPos], w: float, use_pattern: bool) -> bool:
-            conns = []
-            fallback = False
-            source = terminals[0]
-            for sink in terminals[1:]:
-                path, fb = route_pair(source, sink, w, use_pattern)
-                fallback = fallback or fb
-                conns.append(
-                    _commit_path(
-                        path, gh, gh_edges, occ_h, occ_v, total_h, total_v,
-                        cap_h_layer, cap_v_layer,
+            if not steiner:
+                conns = []
+                fallback = False
+                source = terminals[0]
+                for sink in terminals[1:]:
+                    path, fb = route_pair(source, sink, w, use_pattern)
+                    fallback = fallback or fb
+                    conns.append(
+                        _commit_path(
+                            path, gh, gh_edges, occ_h, occ_v, total_h, total_v,
+                            cap_h_layer, cap_v_layer,
+                        )
                     )
-                )
-                source = sink
+                    source = sink
+                net_conns[net] = conns
+                net_attach[net] = [(None, None)] * len(conns)
+                return fallback
+            conns, attach, fallback = _grow_steiner_tree(
+                terminals,
+                lambda a, b: route_pair(a, b, w, use_pattern),
+                lambda piece: _commit_path(
+                    piece, gh, gh_edges, occ_h, occ_v, total_h, total_v,
+                    cap_h_layer, cap_v_layer,
+                ),
+                gh,
+                gh_edges,
+            )
             net_conns[net] = conns
+            net_attach[net] = attach
             return fallback
 
         # --- Pass 1: pattern routing (L / Z), maze where the pattern overflows ---
@@ -205,6 +223,8 @@ class GlobalRouter(RoutingAlgorithm):
             routing = _assign_tracks(
                 routing, net_conns, design, to_um, pitch, h_layers, v_layers, minx, miny
             )
+        if steiner:
+            routing = _join_steiner_pieces(routing, net_attach, h_layers, v_layers, to_um, pitch)
         for segs in routing.values():
             for seg in segs:
                 seg.setdefault("role", "global")
@@ -751,6 +771,7 @@ def _assign_tracks(
     crossing of the two runs' tracks.
     """
     maxx, maxy = float(design.die_area[2]), float(design.die_area[3])
+    reserved = _pin_reservations(design)
     # (net, conn index, run index) -> track coordinate
     coord: Dict[Tuple[str, int, int], float] = {}
     groups: Dict[Tuple[bool, int, int], List[Tuple[int, int, str, int, int]]] = {}
@@ -775,12 +796,20 @@ def _assign_tracks(
         busy_until = [-1] * len(tracks)  # last gcell index occupied on each track
         owner = [""] * len(tracks)
         spill = 0
+        res = reserved.get(layer) if horizontal else None
         for lo, hi, net, ci, ri in items:
             chosen = -1
+            fallback = -1
             for t in range(len(tracks)):
                 if busy_until[t] < lo or owner[t] == net:
+                    if res and _blocked(res, round(origin + tracks[t], 4), minx + lo * pitch, minx + (hi + 1) * pitch, net):
+                        if fallback < 0:
+                            fallback = t
+                        continue
                     chosen = t
                     break
+            if chosen < 0:
+                chosen = fallback
             if chosen < 0:
                 chosen = spill % len(tracks)  # over capacity: shares a track
                 spill += 1
@@ -812,3 +841,231 @@ def _assign_tracks(
     for net, segs in routing.items():
         out.setdefault(net, segs)
     return out
+
+
+def _path_edge_keys(path: List[GridPos], gh: int, gh_edges: int) -> List[Tuple[bool, int]]:
+    keys: List[Tuple[bool, int]] = []
+    for a, b in zip(path, path[1:]):
+        if a[1] == b[1]:
+            keys.append((True, min(a[0], b[0]) * gh + a[1]))
+        else:
+            keys.append((False, a[0] * gh_edges + min(a[1], b[1])))
+    return keys
+
+
+_PRIM_FULL_LIMIT = 300
+
+
+def _grow_steiner_tree(
+    terminals: List[GridPos],
+    route_pair: Callable[[GridPos, GridPos], Tuple[List[GridPos], bool]],
+    commit: Callable[[List[GridPos]], Any],
+    gh: int,
+    gh_edges: int,
+) -> Tuple[List[Any], List[Tuple[bool, bool]], bool]:
+    """Route a multi-pin net as a growing rectilinear Steiner tree.
+
+    Terminals join in Prim order: the next terminal is the one closest to any
+    gcell already on the tree (pins *and* wire), and it is routed from that
+    nearest tree gcell, so branches tap existing wire and Steiner points fall
+    out naturally. Edges the net already owns are never committed twice.
+
+    Returns (committed pieces, per-piece (start_attach, end_attach), fallback).
+    An attach flag is set when that end of the piece taps the tree at a gcell
+    that is not a terminal (a Steiner point), so it needs a connector later.
+    """
+    term_set = set(terminals)
+    root = terminals[0]
+    tree: Set[GridPos] = {root}
+    own: Set[Tuple[bool, int]] = set()
+    remaining = [t for t in dict.fromkeys(terminals[1:]) if t != root]
+    best: Dict[GridPos, Tuple[int, GridPos]] = {
+        t: (abs(t[0] - root[0]) + abs(t[1] - root[1]), root) for t in remaining
+    }
+    full = len(remaining) <= _PRIM_FULL_LIMIT
+    pieces: List[Any] = []
+    attach: List[Tuple[Optional[GridPos], Optional[GridPos]]] = []
+    fallback = False
+    while remaining:
+        idx = min(range(len(remaining)), key=lambda i: (best[remaining[i]][0], remaining[i]))
+        t = remaining.pop(idx)
+        if t in tree:
+            continue
+        src = best[t][1]
+        path, fb = route_pair(src, t)
+        fallback = fallback or fb
+        if not path or path[-1] != t:
+            path = (path or [src]) + [t] if (path and path[-1] != t) else [src, t]
+        # start from the last gcell that is already on the tree
+        k = max(i for i, p in enumerate(path) if p in tree or i == 0)
+        path = path[k:]
+        keys = _path_edge_keys(path, gh, gh_edges)
+        # split into maximal runs of edges the net does not own yet
+        cur: List[GridPos] = []
+        segs: List[List[GridPos]] = []
+        for i, key in enumerate(keys):
+            if key in own:
+                if len(cur) >= 2:
+                    segs.append(cur)
+                cur = []
+                continue
+            if not cur:
+                cur = [path[i]]
+            cur.append(path[i + 1])
+            own.add(key)
+        if len(cur) >= 2:
+            segs.append(cur)
+        for piece in segs:
+            s_att = piece[0] if (piece[0] in tree and piece[0] not in term_set) else None
+            e_att = piece[-1] if (piece[-1] in tree and piece[-1] not in term_set and piece[-1] != t) else None
+            pieces.append(commit(piece))
+            attach.append((s_att, e_att))
+        new_nodes = [p for p in path if p not in tree]
+        tree.update(path)
+        if not full:
+            new_nodes = [t]
+        for r in remaining:
+            d0 = best[r][0]
+            for p in new_nodes:
+                d = abs(r[0] - p[0]) + abs(r[1] - p[1])
+                if d < d0:
+                    d0 = d
+                    best[r] = (d, p)
+    return pieces, attach, fallback
+
+
+def _seg_dir(seg: dict) -> Optional[bool]:
+    """True = horizontal, False = vertical, None = zero-length."""
+    if abs(float(seg["y1"]) - float(seg["y2"])) < 1e-9 and abs(float(seg["x1"]) - float(seg["x2"])) > 1e-9:
+        return True
+    if abs(float(seg["x1"]) - float(seg["x2"])) < 1e-9 and abs(float(seg["y1"]) - float(seg["y2"])) > 1e-9:
+        return False
+    return None
+
+
+def _project(px: float, py: float, seg: dict) -> Tuple[float, float, float]:
+    x1, y1, x2, y2 = float(seg["x1"]), float(seg["y1"]), float(seg["x2"]), float(seg["y2"])
+    qx = min(max(px, min(x1, x2)), max(x1, x2))
+    qy = min(max(py, min(y1, y2)), max(y1, y2))
+    return qx, qy, abs(px - qx) + abs(py - qy)
+
+
+def _join_steiner_pieces(
+    routing: Dict[str, List[dict]],
+    net_attach: Dict[str, List[Tuple[Optional[GridPos], Optional[GridPos]]]],
+    h_layers: List[str],
+    v_layers: List[str],
+    to_um: Callable[[GridPos], Tuple[float, float]],
+    pitch: float,
+) -> Dict[str, List[dict]]:
+    """Connect each branch that taps a Steiner point to the wire it taps.
+
+    After track assignment a branch starts on its own track, a little off the
+    trunk it grew from. Add a short jog from the branch end to the nearest
+    point of an earlier piece, and split that trunk segment at the tap so the
+    layer change gets a real via.
+    """
+    out: Dict[str, List[dict]] = {}
+    for net, segs in routing.items():
+        flags = net_attach.get(net)
+        if not flags or not any(a is not None or b is not None for a, b in flags):
+            out[net] = segs
+            continue
+        by_conn: Dict[int, List[int]] = {}
+        for i, sg in enumerate(segs):
+            if "conn" in sg:
+                by_conn.setdefault(int(sg["conn"]), []).append(i)
+        segs = [dict(sg) for sg in segs]
+        extra: List[dict] = []
+        for ci, (s_att, e_att) in enumerate(flags):
+            idxs = by_conn.get(ci)
+            if not idxs:
+                continue
+            ends = []
+            if s_att is not None:
+                f = segs[idxs[0]]
+                ends.append((float(f["x1"]), float(f["y1"]), f, s_att))
+            if e_att is not None:
+                l = segs[idxs[-1]]
+                ends.append((float(l["x2"]), float(l["y2"]), l, e_att))
+            for px, py, own_seg, gpos in ends:
+                bx0, by0 = to_um(gpos)
+                box = (bx0 - 1e-6, by0 - 1e-6, bx0 + pitch + 1e-6, by0 + pitch + 1e-6)
+                best_j = -1
+                best = (0.0, 0.0, 1e30)
+                best_key = (True, True, 1e30)
+                # Prefer a tap that lands inside the trunk (no extension along the
+                # trunk's track, which could run into another net on that track).
+                pool = [(j, sg) for j, sg in enumerate(segs)] + [(-2 - j, sg) for j, sg in enumerate(extra)]
+                for j, sg in pool:
+                    c = sg.get("conn")
+                    if c is None or int(c) >= ci:
+                        continue
+                    q = _project(px, py, sg)
+                    tdir_c = _seg_dir(sg)
+                    clamped = (abs(q[0] - px) > 1e-9) if tdir_c is True else (abs(q[1] - py) > 1e-9)
+                    inside = box[0] <= q[0] <= box[2] and box[1] <= q[1] <= box[3]
+                    key = (not inside, clamped, q[2])
+                    if key < best_key:
+                        best_key, best, best_j = key, q, j
+                if best_j == -1 or best[2] < 1e-9:
+                    continue
+                qx, qy, _d = best
+                tgt = segs[best_j] if best_j >= 0 else extra[-2 - best_j]
+                tdir = _seg_dir(tgt)
+                odir = _seg_dir(own_seg)
+                # leg 1: perpendicular to the trunk, lands on the trunk's line
+                if tdir is True:
+                    mid = (px, qy)
+                    perp_layer = own_seg["layer"] if odir is False else v_layers[0]
+                else:
+                    mid = (qx, py)
+                    perp_layer = own_seg["layer"] if odir is True else h_layers[0]
+                if abs(mid[0] - px) + abs(mid[1] - py) > 1e-9:
+                    extra.append({"layer": perp_layer, "x1": px, "y1": py, "x2": mid[0], "y2": mid[1],
+                                  "role": "global", "conn": ci})
+                if abs(mid[0] - qx) + abs(mid[1] - qy) > 1e-9:
+                    extra.append({"layer": tgt["layer"], "x1": mid[0], "y1": mid[1], "x2": qx, "y2": qy,
+                                  "role": "global", "conn": ci})
+                # split the trunk at the tap so the via is at a segment end
+                tx1, ty1, tx2, ty2 = float(tgt["x1"]), float(tgt["y1"]), float(tgt["x2"]), float(tgt["y2"])
+                interior = (abs(qx - tx1) + abs(qy - ty1) > 1e-9) and (abs(qx - tx2) + abs(qy - ty2) > 1e-9)
+                if interior:
+                    second = dict(tgt)
+                    second["x1"], second["y1"] = qx, qy
+                    tgt["x2"], tgt["y2"] = qx, qy
+                    extra.append(second)
+        out[net] = segs + extra
+    return out
+
+
+def _pin_reservations(design: DesignObject) -> Dict[str, Dict[float, List[Tuple[float, float, str]]]]:
+    """Met1 track spans over each cell pin, kept free for that pin's access via.
+
+    For every placed cell pin the met1 track nearest its centre is reserved
+    over the pin (plus a via pad). Global met1 runs avoid those spans when
+    another track is free, so pin access does not land on someone else's wire.
+    """
+    tech = design.tech or {}
+    info = (tech.get("layers") or {}).get("met1") or {}
+    p = float(info.get("pitch_um") or 0.34)
+    off = float(info.get("offset_um") or p / 2)
+    res: Dict[float, List[Tuple[float, float, str]]] = {}
+    for net, ninfo in design.nets.items():
+        for inst, pin in ninfo.get("pins", []) or []:
+            if str(inst).startswith("PORT:"):
+                continue
+            xy = instance_pin_xy(design, inst, pin)
+            if xy is None:
+                continue
+            k = round((xy[1] - off) / p)
+            ty = round(off + k * p, 4)
+            res.setdefault(ty, []).append((xy[0] - 0.6, xy[0] + 0.6, net))
+    return {"met1": res}
+
+
+def _blocked(res: Dict[float, List[Tuple[float, float, str]]], coord: float, lo: float, hi: float, net: str) -> bool:
+    for a, b, owner in res.get(coord, ()):
+        if owner != net and a < hi and lo < b:
+            return True
+    return False
