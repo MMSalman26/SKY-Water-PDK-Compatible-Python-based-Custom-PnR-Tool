@@ -10,6 +10,7 @@ from pnr_tool.algorithms.clock_opt import HTreeClockOpt
 from pnr_tool.algorithms.eplace import ElectrostaticPlacement
 from pnr_tool.algorithms.placement import ForceDirectedPlacement
 from pnr_tool.algorithms.random_place import RandomPlacement
+from pnr_tool.algorithms.droute import DetailedRouter
 from pnr_tool.algorithms.routing import GlobalRouter
 
 T = TypeVar("T")
@@ -28,7 +29,9 @@ _CLOCK_ALIASES: Dict[str, Type[ClockOptAlgorithm]] = {
     "htree": HTreeClockOpt,
 }
 _ROUTING_ALIASES: Dict[str, Type[RoutingAlgorithm]] = {
-    "default": GlobalRouter,
+    "default": DetailedRouter,
+    "detailed": DetailedRouter,
+    "detail": DetailedRouter,
     "global": GlobalRouter,
 }
 
@@ -136,7 +139,7 @@ def load_routing(spec: AlgoSpec = None) -> tuple[RoutingAlgorithm, str]:
         kind="routing",
         abc=RoutingAlgorithm,
         aliases=_ROUTING_ALIASES,
-        default_cls=GlobalRouter,
+        default_cls=DetailedRouter,
     )
 
 
