@@ -111,6 +111,10 @@ class HTreeClockOpt(ClockOptAlgorithm):
         cts_cfg = config.get("cts", {})
         max_fanout = max(2, int(cts_cfg.get("max_fanout", 16)))
         max_levels = max(1, int(cts_cfg.get("max_levels", 10)))
+        # Above the leaves a small branching factor keeps every buffer's
+        # children close together (H-tree like), so upper-level wire delays
+        # match; the leaves use the full max_fanout.
+        branch_fanout = max(2, int(cts_cfg.get("branch_fanout", 4)))
         buf_type = cts_cfg.get("buffer_cell") or self._pick_buffer(design)
         buf_lib = design.library.get("cells", {}).get(buf_type, {})
         buf_w = float(buf_lib.get("width", 1.38))
@@ -150,9 +154,17 @@ class HTreeClockOpt(ClockOptAlgorithm):
         die = design.die_area
         row_h_cts = row_h
 
+        rebuild = bool(cts_cfg.get("rebuild_existing", True))
+        removed_existing = 0
         for ci, (clk, info) in enumerate(sorted(roots.items())):
             sinks = [(i, p) for i, p in info["sinks"] if i in design.instances]
             existing = info["existing_buffers"]
+            if existing and sinks and rebuild:
+                # A netlist from an earlier CTS run (e.g. OpenLane final GL):
+                # its buffers sit wherever placement put them, so tear the old
+                # tree down and build one for this placement.
+                removed_existing += _remove_clock_buffers(design, clk, existing, sinks, legalizer)
+                existing = []
             if existing or not sinks:
                 clock_out[clk] = {
                     "root": existing[-1] if existing else None,
@@ -182,9 +194,10 @@ class HTreeClockOpt(ClockOptAlgorithm):
             root_name: Optional[str] = None
 
             while True:
-                clusters = _cluster_nodes(current, xy, max_fanout, max_levels)
+                fo = max_fanout if level == 0 else branch_fanout
+                clusters = _cluster_nodes(current, xy, fo, max_levels)
                 # If everything fits under one driver and we're at top, attach to clk
-                if len(clusters) == 1 and (len(current) <= max_fanout or level >= max_levels - 1):
+                if len(clusters) == 1 and (len(current) <= fo or level >= max_levels - 1):
                     members = clusters[0]["nodes"]
                     cx, cy = clusters[0]["xy"]
                     root_name = f"CTS_ROOT_{ci}"
@@ -313,7 +326,8 @@ class HTreeClockOpt(ClockOptAlgorithm):
                     break
 
             if bool(cts_cfg.get("balance", True)):
-                bal = _balance_leaf_buffers(design, assignments, buf_type)
+                bal = _balance_tree(design, assignments, buf_type, legalizer,
+                                    rounds=int(cts_cfg.get("balance_rounds", 3)))
             else:
                 bal = {}
             clock_out[clk] = {
@@ -329,8 +343,18 @@ class HTreeClockOpt(ClockOptAlgorithm):
                 ),
             }
 
+        for bname, binfo in new_buffers.items():
+            if bname in design.instances and bname in design.cells:
+                inst = design.instances[bname]
+                binfo.update({"cell_type": design.cells[bname]["cell_type"], "x": float(inst["x"]),
+                              "y": float(inst["y"]), "orientation": inst.get("orientation", binfo.get("orientation"))})
         design.die_area = legalizer.die_area
         design.meta["cts_overflow_buffers"] = legalizer.overflow
+        design.meta["cts_removed_existing_buffers"] = removed_existing
+        skews = [v.get("balance", {}).get("skew_after_ns") for v in clock_out.values()]
+        skews = [float(x) for x in skews if x is not None]
+        if skews:
+            design.meta["cts_estimated_skew_ns"] = round(max(skews), 4)
         return {"new_buffers": new_buffers, "clock_nets": clock_out}
 
     @staticmethod
@@ -378,30 +402,72 @@ def _cluster_nodes(
     max_fanout: int,
     max_levels: int,
 ) -> List[Dict[str, Any]]:
-    """Recursive median bipartition until each cluster has ≤ max_fanout nodes."""
+    """Split ``nodes`` into ceil(N / max_fanout) clusters of equal size.
+
+    Recursive bisection along the longer side of each group's bounding box,
+    with the cut placed so both halves get a whole number of clusters. Equal
+    cluster sizes give every driver about the same load, and cutting the long
+    side keeps clusters compact, so leaf wire delays match too.
+    """
 
     def centroid(group: List[Node]) -> Tuple[float, float]:
-        # centre of the bounding box: minimizes the longest buffer->sink wire,
-        # which balances wire delay inside the cluster better than the mean
+        # centre of the bounding box: minimizes the longest driver->sink wire
         xs = [xy[s][0] for s in group]
         ys = [xy[s][1] for s in group]
         return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
 
-    def split(group: List[Node], depth: int) -> List[Dict[str, Any]]:
-        if len(group) <= max_fanout or depth >= max_levels:
-            cx, cy = centroid(group)
-            return [{"nodes": group, "xy": (cx, cy)}]
-        axis = depth % 2
-        ordered = sorted(group, key=lambda s: xy[s][axis])
-        mid = len(ordered) // 2
-        if mid == 0 or mid == len(ordered):
-            cx, cy = centroid(group)
-            return [{"nodes": group, "xy": (cx, cy)}]
-        return split(ordered[:mid], depth + 1) + split(ordered[mid:], depth + 1)
+    def split(group: List[Node], k: int, depth: int) -> List[Dict[str, Any]]:
+        if k <= 1 or len(group) <= 1 or depth > 4 * max_levels + 16:
+            return [{"nodes": group, "xy": centroid(group)}]
+        xs = [xy[s][0] for s in group]
+        ys = [xy[s][1] for s in group]
+        axis = 0 if (max(xs) - min(xs)) >= (max(ys) - min(ys)) else 1
+        ordered = sorted(group, key=lambda s: (xy[s][axis], xy[s][1 - axis]))
+        k1 = k // 2
+        cut = int(round(len(ordered) * k1 / k))
+        cut = min(max(cut, 1), len(ordered) - 1)
+        return split(ordered[:cut], k1, depth + 1) + split(ordered[cut:], k - k1, depth + 1)
 
     if not nodes:
         return []
-    return split(nodes, 1)
+    k = max(1, -(-len(nodes) // max_fanout))
+    return split(list(nodes), k, 1)
+
+
+def _remove_clock_buffers(
+    design: DesignObject,
+    root_net: str,
+    buffers: List[str],
+    sinks: List[Sink],
+    legalizer: "RowLegalizer",
+) -> int:
+    """Delete an existing clock buffer tree and hang every sink on ``root_net``."""
+    bufset = set(buffers)
+    for inst, pin in sinks:
+        old = (design.cells.get(inst, {}).get("pins") or {}).get(pin)
+        if old and old != root_net:
+            _rewire_pin(design, old, root_net, inst, pin)
+    removed = 0
+    for b in buffers:
+        cell = design.cells.get(b)
+        if cell is None:
+            continue
+        for _pin, net in (cell.get("pins") or {}).items():
+            ninfo = design.nets.get(net)
+            if ninfo is None:
+                continue
+            ninfo["pins"] = [p for p in ninfo["pins"] if p[0] != b]
+            if ninfo.get("driver") and ninfo["driver"][0] == b:
+                ninfo["driver"] = None
+                ninfo["drivers"] = []
+            if net != root_net and not any(p[0] not in bufset for p in ninfo["pins"]):
+                del design.nets[net]
+        inst = design.instances.pop(b, None)
+        if inst is not None:
+            legalizer.release(float(inst["x"]), float(inst["y"]), float(inst.get("width", 0.0)))
+        del design.cells[b]
+        removed += 1
+    return removed
 
 
 def _ensure_net(design: DesignObject, net: str) -> dict:
@@ -538,6 +604,156 @@ def _balance_leaf_buffers(design: DesignObject, assignments: Dict[str, List[str]
                 resized += 1
     after = skew()
     return {"skew_before_ns": round(before, 4), "skew_after_ns": round(after, 4), "resized": resized}
+
+
+def _balance_tree(
+    design: DesignObject,
+    assignments: Dict[str, List[str]],
+    buf_type: str,
+    legalizer: "RowLegalizer",
+    rounds: int = 3,
+) -> Dict[str, Any]:
+    """Size clock buffers level by level so all subtrees arrive together.
+
+    Each round walks the tree from the root's children down to the leaves.
+    For every buffer it estimates the arrival of its subtree's sinks with each
+    drive strength of the buffer family (delay change at the buffer's real
+    input slew and load) and picks the one closest to the level's target (the
+    median subtree arrival, which upsizes late subtrees and downsizes early
+    ones). Arrivals are re-propagated after each level. A wider cell that no
+    longer fits in place is moved to the nearest free slot. The best tree seen
+    (by skew) is kept.
+    """
+    from pnr_tool.checkers.sta import _propagated_clock
+    from pnr_tool.pdk.lib_parser import lookup_cell_delay
+
+    from pnr_tool.design.graph import infer_drivers
+
+    # new buffer outputs are not yet recorded as net drivers
+    infer_drivers(design)
+    fam = _clkbuf_family(design, buf_type)
+    lib = design.library.get("cells", {})
+    nets = list(assignments)
+    drv = {net: (design.nets.get(net, {}).get("driver") or (None, None)) for net in nets}
+    buf_net = {d[0]: net for net, d in drv.items() if d[0]}
+    children: Dict[str, List[str]] = {
+        b: [m for m in assignments[net] if m in buf_net] for b, net in buf_net.items()
+    }
+    sinks_of: Dict[str, List[str]] = {}
+
+    def collect(b: str) -> List[str]:
+        if b in sinks_of:
+            return sinks_of[b]
+        out = [m for m in assignments[buf_net[b]] if m not in buf_net]
+        for c in children[b]:
+            out.extend(collect(c))
+        sinks_of[b] = out
+        return out
+
+    for b in buf_net:
+        collect(b)
+    # levels from the top: depth = number of buffer ancestors
+    parent = {c: b for b, cs in children.items() for c in cs}
+    depth: Dict[str, int] = {}
+    for b in buf_net:
+        d, cur = 0, b
+        while cur in parent:
+            cur = parent[cur]
+            d += 1
+        depth[b] = d
+    max_depth = max(depth.values()) if depth else 0
+
+    def state() -> Tuple[float, Dict[str, Any]]:
+        loads = _est_clock_loads(design, nets)
+        prop = _propagated_clock(design, loads)
+        vals = [prop["lat"][m] for b in buf_net for m in sinks_of[b] if m in prop["lat"]]
+        sk = float(max(vals) - min(vals)) if vals else 0.0
+        return sk, {"prop": prop, "loads": loads}
+
+    def snapshot() -> Dict[str, Tuple[str, float, float, float]]:
+        return {b: (design.cells[b]["cell_type"], float(design.instances[b]["x"]),
+                    float(design.instances[b]["y"]), float(design.instances[b].get("width", 0.0)))
+                for b in buf_net}
+
+    before, st = state()
+    best_skew, best_snap = before, snapshot()
+    if len(fam) < 2 or len(buf_net) < 2:
+        return {"skew_before_ns": round(before, 4), "skew_after_ns": round(before, 4), "resized": 0}
+    resized = 0
+    for _r in range(max(1, rounds)):
+        for lvl in range(1, max_depth + 1) if max_depth >= 1 else [0]:
+            group = [b for b, d in depth.items() if d == lvl]
+            if len(group) < 2:
+                continue
+            prop, loads = st["prop"], st["loads"]
+            lat = prop["lat"]
+            sub = {}
+            for b in group:
+                v = [lat[m] for m in sinks_of[b] if m in lat]
+                if v:
+                    sub[b] = (max(v) + min(v)) / 2
+            if len(sub) < 2:
+                continue
+            target = sorted(sub.values())[len(sub) // 2]
+            changed = False
+            for b, arr_now in sub.items():
+                cur = design.cells[b]["cell_type"]
+                cell = lib.get(cur, {})
+                pins = cell.get("pins", {})
+                in_pin = next((p for p, i in pins.items() if i.get("direction") == "input"), "A")
+                out_pin = next((p for p, i in pins.items() if i.get("direction") == "output"), "X")
+                in_net = design.cells[b]["pins"].get(in_pin)
+                s_in = 0.08
+                load = loads.get(buf_net[b], 0.01)
+                d_cur, _ = lookup_cell_delay(cell, in_pin, out_pin, s_in, load, "rise")
+                opts = []
+                for name in fam:
+                    d, _ = lookup_cell_delay(lib.get(name, {}), in_pin, out_pin, s_in, load, "rise")
+                    opts.append((abs(arr_now + d - d_cur - target), fam.index(name), name))
+                _cost, _i, pick = min(opts)
+                if pick != cur and _resize_buffer(design, b, pick, legalizer):
+                    resized += 1
+                    changed = True
+            if changed:
+                sk, st = state()
+                if sk < best_skew - 1e-6:
+                    best_skew, best_snap = sk, snapshot()
+    # restore the best tree seen
+    cur_snap = snapshot()
+    if cur_snap != best_snap:
+        for b, (ct, x, y, w) in best_snap.items():
+            if cur_snap[b] != (ct, x, y, w):
+                ox, oy, ow = cur_snap[b][1], cur_snap[b][2], cur_snap[b][3]
+                legalizer.release(ox, oy, ow)
+                legalizer.occupy(x, y, w)
+                design.cells[b]["cell_type"] = ct
+                design.instances[b].update({"x": x, "y": y, "width": w,
+                                            "orientation": orientation_for_y(y, float(design.die_area[1]), float(design.instances[b].get("height", 2.72)) or 2.72)})
+    after, _ = state()
+    return {"skew_before_ns": round(before, 4), "skew_after_ns": round(after, 4), "resized": resized}
+
+
+def _resize_buffer(design: DesignObject, buf: str, new_type: str, legalizer: "RowLegalizer") -> bool:
+    """Swap ``buf`` to ``new_type``; move it to the nearest free slot if it no longer fits."""
+    lib = design.library.get("cells", {})
+    inst = design.instances[buf]
+    w_new = float(lib.get(new_type, {}).get("width", inst.get("width", 1.38)))
+    x, y, w_old = float(inst["x"]), float(inst["y"]), float(inst.get("width", w_new))
+    legalizer.release(x, y, w_old)
+    if w_new <= w_old + 1e-9 or legalizer.is_free(x, y, w_new):
+        legalizer.occupy(x, y, w_new)
+        nx, ny = x, y
+    else:
+        cx = x + w_old / 2 - w_new / 2
+        nx, ny = legalizer.reserve(w_new, cx, y)
+        if abs(nx - x) + abs(ny - y) > 20.0:  # too far: keep the old size
+            legalizer.release(nx, ny, w_new)
+            legalizer.occupy(x, y, w_old)
+            return False
+    design.cells[buf]["cell_type"] = new_type
+    inst.update({"x": nx, "y": ny, "width": w_new,
+                 "orientation": orientation_for_y(ny, float(design.die_area[1]), float(inst.get("height", 2.72)) or 2.72)})
+    return True
 
 
 def _fits(design: DesignObject, buf: str, new_w: float) -> bool:

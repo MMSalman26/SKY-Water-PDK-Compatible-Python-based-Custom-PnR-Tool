@@ -96,4 +96,42 @@ def build_scorecard_metrics(design: DesignObject) -> Dict[str, Any]:
         "via_count": count_vias(design.routing),
         "routing_fallback_count": len(fallbacks) if isinstance(fallbacks, (list, tuple)) else int(fallbacks or 0),
         "cts_buffer_count": len(design.clock_tree.get("new_buffers", {}) or {}),
+        **_stage_quality(design),
     }
+
+
+def _stage_quality(design: DesignObject) -> Dict[str, Any]:
+    """Per-stage quality numbers the stages leave in ``design.meta``."""
+    meta = design.meta or {}
+    out: Dict[str, Any] = {}
+    lib = (design.library or {}).get("cells", {})
+    die = die_area_um2(design.die_area)
+    if die > 0 and design.instances:
+        std = 0.0
+        logic = 0.0
+        for name, inst in design.instances.items():
+            a = float(inst.get("width", 0.0)) * float(inst.get("height", 0.0))
+            std += a
+            ctype = (design.cells.get(name) or {}).get("cell_type", "")
+            if name in design.cells and "tapvpwrvgnd" not in ctype and "__decap" not in ctype and "__fill" not in ctype:
+                logic += a
+        out["utilization"] = round(std / die, 4)
+        out["logic_utilization"] = round(logic / die, 4)
+    ep = meta.get("eplace") or {}
+    if ep:
+        out["global_place_overflow"] = ep.get("overflow")
+        out["global_place_iterations"] = ep.get("iterations")
+    leg = meta.get("legalization") or {}
+    if leg:
+        out["legalize_mean_disp_um"] = leg.get("mean_disp_um")
+        out["legalize_max_disp_um"] = leg.get("max_disp_um")
+    for key in ("routing_overflow_total", "routing_overflow_h", "routing_overflow_v"):
+        if key in meta:
+            out[key.replace("routing_", "route_")] = meta[key]
+    cong = meta.get("routing_congestion") or {}
+    if cong:
+        out["route_max_edge_utilization"] = cong.get("max_edge_utilization")
+        out["route_edges_over_100pct"] = cong.get("edges_over_100pct")
+    if "cts_estimated_skew_ns" in meta:
+        out["cts_estimated_skew_ns"] = meta["cts_estimated_skew_ns"]
+    return out

@@ -94,6 +94,34 @@ class RowLegalizer:
         ends.insert(pos, x + width)
         self._tail[row] = max(self._tail.get(row, self.minx), x + width)
 
+    def is_free(self, x: float, y: float, width: float) -> bool:
+        """True if [x, x + width) in the row at ``y`` overlaps nothing and is inside the die."""
+        if x < self.minx - 1e-9 or x + width > self.maxx + 1e-9:
+            return False
+        row = self.row_of(y)
+        starts = self._starts.get(row, [])
+        ends = self._ends.get(row, [])
+        pos = bisect.bisect_left(starts, x + width - 1e-9)
+        for i in range(max(0, pos - 64), pos):
+            if ends[i] > x + 1e-9 and starts[i] < x + width - 1e-9:
+                return False
+        return True
+
+    def release(self, x: float, y: float, width: float) -> bool:
+        """Free an interval previously occupied at (x, y); True if found."""
+        row = self.row_of(y)
+        starts = self._starts.get(row, [])
+        ends = self._ends.get(row, [])
+        pos = bisect.bisect_left(starts, x - 1e-6)
+        while pos < len(starts) and starts[pos] <= x + 1e-6:
+            if abs(ends[pos] - starts[pos] - width) < 1e-6 or abs(ends[pos] - (x + width)) < 1e-6 + self.spacing:
+                del starts[pos]
+                del ends[pos]
+                self._tail[row] = max(ends) if ends else self.minx
+                return True
+            pos += 1
+        return False
+
     def reserve(self, width: float, target_x: float, target_y: float) -> Tuple[float, float]:
         """Reserve ``width`` near (target_x, target_y); returns the legal corner."""
         width = float(width)

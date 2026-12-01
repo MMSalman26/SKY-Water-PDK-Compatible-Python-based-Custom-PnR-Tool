@@ -1,28 +1,28 @@
 {
   "ALU": {
     "drc_open": 0,
-    "drc_short": 2041,
-    "drc_total": 3080,
-    "hold_wns_ps": -127.1,
-    "hpwl_um": 14377.4,
+    "drc_short": 2339,
+    "drc_total": 3302,
+    "hold_wns_ps": -203.9,
+    "hpwl_um": 12963.5,
     "placement_overflow": 0,
-    "routed_wl_um": 23479.2,
+    "routed_wl_um": 22300.6,
     "routing_fallbacks": 0,
     "routing_overflow": 0,
-    "setup_wns_ps": 1023.3,
-    "via_count": 11986
+    "setup_wns_ps": 946.3,
+    "via_count": 12431
   },
   "medium_design": {
     "drc_open": 0,
-    "drc_short": 3029,
-    "drc_total": 6814,
-    "hold_wns_ps": 426.0,
-    "hpwl_um": 19211.5,
+    "drc_short": 2374,
+    "drc_total": 5771,
+    "hold_wns_ps": 433.8,
+    "hpwl_um": 16954.8,
     "placement_overflow": 0,
-    "routed_wl_um": 35586.2,
+    "routed_wl_um": 33121.4,
     "routing_fallbacks": 0,
     "routing_overflow": 0,
-    "setup_wns_ps": 872.2,
-    "via_count": 26867
+    "setup_wns_ps": 947.7,
+    "via_count": 26403
   }
 }

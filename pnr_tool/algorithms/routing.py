@@ -238,6 +238,23 @@ class GlobalRouter(RoutingAlgorithm):
             + sum(max(0, total_v[e] - cap_v[e]) for e in range(n_v))
         )
         design.meta["routing_repair_passes"] = passes_run
+        # Congestion summary (ratio of demand to capacity on gcell edges)
+        util = [total_h[e] / cap_h[e] for e in range(n_h) if cap_h[e] > 0] + [
+            total_v[e] / cap_v[e] for e in range(n_v) if cap_v[e] > 0
+        ]
+        if util:
+            nu = len(util)
+            design.meta["routing_congestion"] = {
+                "edges": nu,
+                "max_edge_utilization": round(max(util), 3),
+                "mean_edge_utilization": round(sum(util) / nu, 4),
+                "edges_over_90pct": round(sum(1 for u in util if u > 0.9) / nu, 5),
+                "edges_over_100pct": round(sum(1 for u in util if u > 1.0) / nu, 5),
+                "zero_capacity_edges_used": int(
+                    sum(1 for e in range(n_h) if cap_h[e] == 0 and total_h[e] > 0)
+                    + sum(1 for e in range(n_v) if cap_v[e] == 0 and total_v[e] > 0)
+                ),
+            }
         design.meta["routing_capacity"] = {
             "h_layers": {name: _median(c) for name, c in zip(h_layers, cap_h_layer)},
             "v_layers": {name: _median(c) for name, c in zip(v_layers, cap_v_layer)},
