@@ -19,8 +19,11 @@ def find_qor_files(root: Path) -> List[Path]:
     return sorted(root.rglob("*.qor.json"))
 
 
-# Per-stage layout JSON size budget for embedding (file:// cannot fetch siblings).
-_MAX_EMBED_LAYOUT_BYTES = 5_000_000
+# Total per-run budget for embedding stage layout JSON into the dashboard
+# (file:// pages cannot fetch sibling files). Each stage goes into its own
+# <script type="application/json"> block that the viewer parses only when
+# that stage is opened, so a large budget does not slow page load.
+_MAX_EMBED_LAYOUT_BYTES = 64_000_000
 
 
 def load_reports(
@@ -43,7 +46,7 @@ def load_reports(
 
 
 def _embed_layout_views(run_dir: Path) -> Dict[str, Any]:
-    """Inline stage layout JSON so the viewer works without HTTP fetch."""
+    """Stage -> layout JSON text to inline so the viewer works without HTTP fetch."""
     embedded: Dict[str, Any] = {}
     total = 0
     # Prefer routing first so the default stage always works when space is tight.
@@ -63,11 +66,48 @@ def _embed_layout_views(run_dir: Path) -> Dict[str, Any]:
             if stage != "routing":
                 continue
         try:
-            embedded[stage] = json.loads(fpath.read_text(encoding="utf-8"))
-            total += size
-        except (OSError, json.JSONDecodeError):
+            text = fpath.read_text(encoding="utf-8").strip()
+        except OSError:
             continue
+        if not text.startswith("{"):
+            continue
+        embedded[stage] = text  # embedded verbatim, no parse/re-dump
+        total += size
     return embedded
+
+
+def _json_for_script(text: str) -> str:
+    # Prevent embedded JSON / strings from prematurely closing the <script>.
+    return (
+        text.replace("<", "\\u003c")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _split_embedded_layouts(
+    reports: Sequence[Mapping[str, Any]],
+) -> tuple[List[dict[str, Any]], List[str]]:
+    """Move embedded stage layouts out of the report JSON into lazy blocks."""
+    slim: List[dict[str, Any]] = []
+    blocks: List[str] = []
+    for ri, report in enumerate(reports):
+        report = dict(report)
+        embedded = report.pop("_layout_embedded", None) or {}
+        ids: Dict[str, str] = {}
+        for stage, view in embedded.items():
+            if not view:
+                continue
+            text = view if isinstance(view, str) else json.dumps(view, separators=(",", ":"))
+            block_id = f"layout-view-{ri}-{stage}"
+            ids[stage] = block_id
+            blocks.append(
+                f'<script type="application/json" id="{block_id}">{_json_for_script(text)}</script>'
+            )
+        if ids:
+            report["_layout_embedded_ids"] = ids
+        slim.append(report)
+    return slim, blocks
 
 
 def _rel_if_exists(target: Path, html_dir: Path) -> Optional[str]:
@@ -121,13 +161,8 @@ def write_html_report(
 ) -> Path:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Prevent embedded JSON / strings from prematurely closing the page <script>.
-    payload = (
-        json.dumps(list(reports), indent=2)
-        .replace("<", "\\u003c")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    slim, layout_blocks = _split_embedded_layouts(reports)
+    payload = _json_for_script(json.dumps(slim, indent=1))
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     scoreboard = _find_scoreboard(out_path.parent) or ""
     scoreboard_style = "" if scoreboard else "display:none"
@@ -137,6 +172,7 @@ def write_html_report(
         .replace("__REPORTS_JSON__", payload)
         .replace("__SCOREBOARD_CSV__", scoreboard)
         .replace("__SCOREBOARD_STYLE__", scoreboard_style)
+        .replace("__LAYOUT_BLOCKS__", "\n".join(layout_blocks))
     )
     out_path.write_text(html, encoding="utf-8")
     return out_path
@@ -506,6 +542,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
       <div class="empty">Select a run on the left, or open a <code>.qor.json</code> file.</div>
     </section>
   </main>
+  __LAYOUT_BLOCKS__
   <script>
     const EMBEDDED = __REPORTS_JSON__;
     const SCOREBOARD_CSV = "__SCOREBOARD_CSV__";
@@ -547,7 +584,6 @@ _TEMPLATE = r"""<!DOCTYPE html>
       cssW: 900,
       cssH: 560,
     };
-    let viewerKeyHandler = null;
     let viewerResizeObs = null;
 
     const el = (id) => document.getElementById(id);
@@ -1327,7 +1363,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
     function reportHasLayout(r) {
       if (!r) return false;
       const views = r._layout_views || {};
-      return !!(r._layout_view || Object.keys(views).length);
+      const ids = r._layout_embedded_ids || {};
+      return !!(r._layout_view || Object.keys(views).length || Object.keys(ids).length || r._layout_embedded);
     }
 
     function isViewerFullscreen() {
@@ -1353,6 +1390,161 @@ _TEMPLATE = r"""<!DOCTYPE html>
       btn.textContent = isViewerFullscreen() ? "Exit fullscreen" : "Fullscreen";
     }
 
+    // ---------------------------------------------------------------------
+    // Layout viewer engine.
+    //  * prepareLayout(): converts the JSON into typed arrays once per stage
+    //    and buckets cells / pins / segments into spatial tiles (each tile
+    //    keeps the bounding box of its contents) for culling and picking.
+    //  * renderScene(): draws everything visible into an offscreen canvas
+    //    (with a margin) using one batched Path2D per colour, with
+    //    level-of-detail rules for outlines, pins and labels.
+    //  * composeViewer(): blits the cached scene with the current pan/zoom
+    //    and draws the hover overlay. Hover and short pans only compose;
+    //    heavy scenes are re-rendered when the interaction pauses.
+    // ---------------------------------------------------------------------
+    const CELL_STYLES = [
+      { fill: "#3d5168", stroke: "#1c2836" },  // 0 logic
+      { fill: "#e8a33d", stroke: "#8a5c10" },  // 1 CTS buffer
+      { fill: "#3d9e8a", stroke: "#1f5c50" },  // 2 tap
+      { fill: "#6b7fd7", stroke: "#343f7a" },  // 3 decap
+    ];
+    const PIN_KIND_COLORS = ["#5ec8d8", "#7fc97f", "#e8a33d", "#e0674f"]; // in, out, clock, power
+    const PIN_MIN_PX_PER_UM = 2.5;     // css px per µm before pins are drawn
+    const PIN_NAME_MIN_PX_PER_UM = 14; // css px per µm before pin names are drawn
+    const MAX_PIN_LABELS = 4000;
+    const SEG_CHUNK = 1024;          // subpaths per stroked path
+    const HEAVY_SCENE_ITEMS = 12000;  // above this, defer re-render while interacting
+    const SCENE_MARGIN = 0.25;         // offscreen margin, fraction of canvas size
+    const viewerRT = {
+      scene: null, sceneView: null, sceneDirty: true, raf: 0, idleTimer: 0,
+      interacting: false, lastRenderMs: 0, lastCost: 0, globalBound: false,
+      stats: { cells: 0, segs: 0, pins: 0, pinsHidden: false },
+      hud: { key: "" },
+    };
+
+    function buildTiles(n, boxOf, die, perTile) {
+      // Counting-sort items into an nx*ny grid by centre; each tile records
+      // the union bbox of its items so long items are still culled correctly.
+      const x0 = die[0], y0 = die[1];
+      const spanX = Math.max(die[2] - die[0], 1e-6), spanY = Math.max(die[3] - die[1], 1e-6);
+      const nt = Math.max(1, Math.min(65536, Math.ceil(n / perTile)));
+      let nx = Math.max(1, Math.round(Math.sqrt(nt * spanX / spanY)));
+      let ny = Math.max(1, Math.ceil(nt / nx));
+      const tw = spanX / nx, th = spanY / ny;
+      const key = new Int32Array(n);
+      const counts = new Int32Array(nx * ny + 1);
+      const b = new Float64Array(4);
+      for (let i = 0; i < n; i++) {
+        boxOf(i, b);
+        let tx = Math.floor(((b[0] + b[2]) * 0.5 - x0) / tw);
+        let ty = Math.floor(((b[1] + b[3]) * 0.5 - y0) / th);
+        tx = tx < 0 ? 0 : (tx >= nx ? nx - 1 : tx);
+        ty = ty < 0 ? 0 : (ty >= ny ? ny - 1 : ty);
+        const k = ty * nx + tx;
+        key[i] = k;
+        counts[k + 1]++;
+      }
+      for (let k = 0; k < nx * ny; k++) counts[k + 1] += counts[k];
+      const starts = counts.slice();
+      const fill = counts.slice(0, nx * ny);
+      const order = new Int32Array(n);
+      const boxes = new Float64Array(nx * ny * 4);
+      for (let k = 0; k < nx * ny; k++) {
+        boxes[k * 4] = Infinity; boxes[k * 4 + 1] = Infinity;
+        boxes[k * 4 + 2] = -Infinity; boxes[k * 4 + 3] = -Infinity;
+      }
+      for (let i = 0; i < n; i++) {
+        const k = key[i];
+        order[fill[k]++] = i;
+        boxOf(i, b);
+        const o = k * 4;
+        if (b[0] < boxes[o]) boxes[o] = b[0];
+        if (b[1] < boxes[o + 1]) boxes[o + 1] = b[1];
+        if (b[2] > boxes[o + 2]) boxes[o + 2] = b[2];
+        if (b[3] > boxes[o + 3]) boxes[o + 3] = b[3];
+      }
+      return { order, starts, boxes, nt: nx * ny };
+    }
+
+    // Calls fn(start, end) for each tile whose bbox meets the query rect.
+    function forTiles(t, qx0, qy0, qx1, qy1, fn) {
+      const bx = t.boxes, st = t.starts;
+      for (let k = 0; k < t.nt; k++) {
+        const o = k * 4;
+        if (bx[o] > qx1 || bx[o + 2] < qx0 || bx[o + 1] > qy1 || bx[o + 3] < qy0) continue;
+        if (st[k] === st[k + 1]) continue;
+        fn(st[k], st[k + 1]);
+      }
+    }
+
+    function prepareLayout(data) {
+      if (data._prep) return data._prep;
+      const t0 = performance.now();
+      const die = (data.die_area || [0, 0, 100, 100]).map(Number);
+      const cells = data.cells || [];
+      const nc = cells.length;
+      const cx = new Float64Array(nc), cy = new Float64Array(nc), cw = new Float64Array(nc), ch = new Float64Array(nc);
+      const cls = new Uint8Array(nc);
+      const pinStart = new Int32Array(nc + 1);
+      let np = 0;
+      for (let i = 0; i < nc; i++) {
+        const c = cells[i];
+        cx[i] = +c.x; cy[i] = +c.y; cw[i] = +c.w || 0; ch[i] = +c.h || 0;
+        cls[i] = c.is_buffer ? 1 : (c.physical === "tap" ? 2 : (c.physical === "decap" ? 3 : 0));
+        pinStart[i] = np;
+        np += (c.pins || []).length;
+      }
+      pinStart[nc] = np;
+      const px = new Float64Array(np), py = new Float64Array(np);
+      const pkind = new Uint8Array(np), pcell = new Int32Array(np);
+      const pname = new Array(np);
+      let p = 0;
+      for (let i = 0; i < nc; i++) {
+        const pins = cells[i].pins || [];
+        for (let j = 0; j < pins.length; j++, p++) {
+          const pin = pins[j];
+          px[p] = +pin.x; py[p] = +pin.y; pcell[p] = i; pname[p] = pin.name;
+          const dir = String(pin.direction || "input").toLowerCase();
+          pkind[p] = pin.is_power ? 3 : (pin.is_clock ? 2 : (dir === "output" ? 1 : 0));
+        }
+      }
+      const cellTiles = buildTiles(nc, (i, b) => { b[0] = cx[i]; b[1] = cy[i]; b[2] = cx[i] + cw[i]; b[3] = cy[i] + ch[i]; }, die, 48);
+      const pinTiles = buildTiles(np, (i, b) => { b[0] = b[2] = px[i]; b[1] = b[3] = py[i]; }, die, 96);
+
+      // Signal segments grouped per layer, each layer tiled separately.
+      const byLayer = new Map();
+      for (const s of (data.segments || [])) {
+        const L = s.layer || "met1";
+        let arr = byLayer.get(L);
+        if (!arr) { arr = []; byLayer.set(L, arr); }
+        arr.push(+s.x1, +s.y1, +s.x2, +s.y2);
+      }
+      const layers = [];
+      let nsegs = 0;
+      for (const [L, arr] of byLayer) {
+        const xy = Float64Array.from(arr);
+        const n = xy.length / 4;
+        nsegs += n;
+        const tiles = buildTiles(n, (i, b) => {
+          const o = i * 4;
+          b[0] = Math.min(xy[o], xy[o + 2]); b[2] = Math.max(xy[o], xy[o + 2]);
+          b[1] = Math.min(xy[o + 1], xy[o + 3]); b[3] = Math.max(xy[o + 1], xy[o + 3]);
+        }, die, 96);
+        layers.push({ layer: L, xy, n, tiles });
+      }
+      layers.sort((a, b) => (a.layer < b.layer ? -1 : 1));
+      const prep = {
+        die, nc, cx, cy, cw, ch, cls, pinStart, np, px, py, pkind, pcell, pname,
+        cellTiles, pinTiles, layers, nsegs,
+        power: (data.power_segments || []).map(s => [String(s.net || "VPWR"), +s.x1, +s.y1, +s.x2, +s.y2]),
+        ports: (data.ports || []).map(pt => [+pt.x, +pt.y]),
+        prepMs: 0,
+      };
+      prep.prepMs = performance.now() - t0;
+      Object.defineProperty(data, "_prep", { value: prep, enumerable: false, configurable: true });
+      return prep;
+    }
+
     function resizeViewerCanvas() {
       const canvas = el("layoutCanvas");
       const wrap = canvas && canvas.parentElement;
@@ -1364,6 +1556,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
         ? Math.min(window.innerHeight * 0.85, 900)
         : Math.min(Math.max(window.innerHeight * 0.52, 420), 640);
       const cssH = Math.max(320, Math.floor(rect.height || fallbackH));
+      if (canvas.width === Math.floor(cssW * dpr) && canvas.height === Math.floor(cssH * dpr) && viewerState.dpr === dpr) return;
+      // Keep the world point under the canvas centre fixed across resizes.
+      const oldW = canvas.width, oldH = canvas.height;
       viewerState.dpr = dpr;
       viewerState.cssW = cssW;
       viewerState.cssH = cssH;
@@ -1371,6 +1566,10 @@ _TEMPLATE = r"""<!DOCTYPE html>
       canvas.height = Math.floor(cssH * dpr);
       canvas.style.width = cssW + "px";
       canvas.style.height = cssH + "px";
+      viewerState.ox += (canvas.width - oldW) / 2;
+      viewerState.oy += (canvas.height - oldH) / 2;
+      viewerRT.scene = null;
+      viewerRT.sceneDirty = true;
     }
 
     function canvasToWorld(cssX, cssY) {
@@ -1387,18 +1586,26 @@ _TEMPLATE = r"""<!DOCTYPE html>
       return [ev.clientX - rect.left, ev.clientY - rect.top];
     }
 
+    function cellVisible(cl) {
+      return cl === 1 ? viewerState.showBuffers : viewerState.showCells;
+    }
+
     function pickCellAt(wx, wy) {
       const data = viewerState.data;
       if (!data || !data.cells) return null;
-      // Topmost last in list; scan reverse
-      for (let i = data.cells.length - 1; i >= 0; i--) {
-        const c = data.cells[i];
-        const isBuf = !!c.is_buffer;
-        if (isBuf && !viewerState.showBuffers) continue;
-        if (!isBuf && !viewerState.showCells) continue;
-        if (wx >= c.x && wx <= c.x + c.w && wy >= c.y && wy <= c.y + c.h) return c;
-      }
-      return null;
+      const P = prepareLayout(data);
+      let hit = -1;
+      forTiles(P.cellTiles, wx, wy, wx, wy, (s, e) => {
+        const ord = P.cellTiles.order;
+        for (let j = s; j < e; j++) {
+          const i = ord[j];
+          if (!cellVisible(P.cls[i])) continue;
+          if (wx >= P.cx[i] && wx <= P.cx[i] + P.cw[i] && wy >= P.cy[i] && wy <= P.cy[i] + P.ch[i]) {
+            if (i > hit) hit = i; // highest index = drawn last
+          }
+        }
+      });
+      return hit >= 0 ? data.cells[hit] : null;
     }
 
     function updateHud() {
@@ -1412,31 +1619,41 @@ _TEMPLATE = r"""<!DOCTYPE html>
       const sel = hc
         ? `<span class="sel">SEL ${escapeHtml(hc.name)} · ${escapeHtml(hc.kind || "?")} x${hc.drive_strength ?? "?"}</span>`
         : `<span>SEL <b>—</b></span>`;
-      const nCells = (viewerState.data && viewerState.data.cells) ? viewerState.data.cells.length : 0;
-      const nSegs = (viewerState.data && viewerState.data.segments) ? viewerState.data.segments.length : 0;
-      hud.innerHTML = `
+      const P = viewerState.data ? prepareLayout(viewerState.data) : null;
+      const nCells = P ? P.nc : 0;
+      const nSegs = P ? P.nsegs : 0;
+      const html = `
         <span>${escapeHtml(viewerState.designName || "—")} · ${escapeHtml(viewerState.stage)}</span>
         <span>ZOOM <b>${zoom}%</b></span>
         <span>${curTxt}</span>
         ${sel}
         <span>CELLS <b>${nCells}</b> · SEGS <b>${nSegs}</b></span>`;
+      if (html !== viewerRT.hud.key) {
+        viewerRT.hud.key = html;
+        hud.innerHTML = html;
+      }
       const tip = el("edaTooltip");
       if (tip) {
-        if (hc) {
-          const strength = hc.drive_strength != null ? String(hc.drive_strength) : "—";
-          const ctype = hc.cell_type || hc.family || "—";
-          tip.innerHTML = `
-            <div class="tt-title">${escapeHtml(hc.name)}</div>
-            <div class="tt-row">Kind <b>${escapeHtml(hc.kind || "unknown")}</b></div>
-            <div class="tt-row">Family <b>${escapeHtml(hc.family || "—")}</b></div>
-            <div class="tt-row">Drive strength <b>${escapeHtml(strength)}</b></div>
-            <div class="tt-row">Cell type <b>${escapeHtml(ctype)}</b></div>
-            <div class="tt-row">Size <b>${Number(hc.w).toFixed(3)} × ${Number(hc.h).toFixed(3)}</b> µm</div>
-            ${hc.is_buffer ? '<div class="tt-row"><b>CTS buffer</b></div>' : ""}
-          `;
-          tip.classList.add("visible");
-        } else {
-          tip.classList.remove("visible");
+        const tipName = hc ? hc.name : null;
+        if (tip._cell !== tipName) {
+          tip._cell = tipName;
+          if (hc) {
+            const strength = hc.drive_strength != null ? String(hc.drive_strength) : "—";
+            const ctype = hc.cell_type || hc.family || "—";
+            tip.innerHTML = `
+              <div class="tt-title">${escapeHtml(hc.name)}</div>
+              <div class="tt-row">Kind <b>${escapeHtml(hc.kind || "unknown")}</b></div>
+              <div class="tt-row">Family <b>${escapeHtml(hc.family || "—")}</b></div>
+              <div class="tt-row">Drive strength <b>${escapeHtml(strength)}</b></div>
+              <div class="tt-row">Cell type <b>${escapeHtml(ctype)}</b></div>
+              <div class="tt-row">Size <b>${Number(hc.w).toFixed(3)} × ${Number(hc.h).toFixed(3)}</b> µm</div>
+              ${hc.is_buffer ? '<div class="tt-row"><b>CTS buffer</b></div>' : ""}
+              ${hc.physical ? `<div class="tt-row"><b>${escapeHtml(hc.physical)} cell</b></div>` : ""}
+            `;
+            tip.classList.add("visible");
+          } else {
+            tip.classList.remove("visible");
+          }
         }
       }
     }
@@ -1519,6 +1736,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
         el(id).addEventListener("click", () => {
           viewerState[key] = !viewerState[key];
           el(id).classList.toggle("on", viewerState[key]);
+          if (key === "showCells" || key === "showBuffers") viewerState.hoverCell = null;
           drawViewer();
         });
       };
@@ -1535,7 +1753,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
       document.querySelectorAll(".layer-chip").forEach((btn) => {
         btn.addEventListener("click", () => {
           const L = btn.getAttribute("data-layer");
-          viewerState.layers[L] = !viewerState.layers[L];
+          viewerState.layers[L] = viewerState.layers[L] === false;
           btn.classList.toggle("on", viewerState.layers[L]);
           btn.classList.toggle("off", !viewerState.layers[L]);
           drawViewer();
@@ -1559,13 +1777,21 @@ _TEMPLATE = r"""<!DOCTYPE html>
         const [mx, my] = eventToCanvasCss(ev, canvas);
         const dpr = viewerState.dpr;
         const cx = mx * dpr, cy = my * dpr;
-        const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+        // Proportional to wheel delta so trackpads (many small events) zoom smoothly.
+        const unit = ev.deltaMode === 1 ? 33 : (ev.deltaMode === 2 ? 400 : 1);
+        const dy = Math.max(-300, Math.min(300, ev.deltaY * unit));
+        let factor = Math.pow(1.12, -dy / 100);
+        const fitDev = (viewerState._fitScale || 1) * dpr;
+        const target = Math.max(fitDev * 0.2, Math.min(fitDev * 20000, viewerState.scale * factor));
+        factor = target / viewerState.scale;
+        if (factor === 1) return;
         const wx = (cx - viewerState.ox) / viewerState.scale;
         const wy = (viewerState.oy - cy) / viewerState.scale;
-        viewerState.scale *= factor;
+        viewerState.scale = target;
         viewerState.ox = cx - wx * viewerState.scale;
         viewerState.oy = cy + wy * viewerState.scale;
-        drawViewer();
+        markInteraction();
+        requestViewerFrame(true);
       }, { passive: false });
 
       canvas.addEventListener("mousedown", (ev) => {
@@ -1575,28 +1801,27 @@ _TEMPLATE = r"""<!DOCTYPE html>
         viewerState.lastY = ev.clientY;
         canvas.classList.add("panning");
       });
-      window.addEventListener("mouseup", () => {
-        viewerState.dragging = false;
-        canvas.classList.remove("panning");
-      });
       canvas.addEventListener("mousemove", (ev) => {
         const [mx, my] = eventToCanvasCss(ev, canvas);
         const [wx, wy] = canvasToWorld(mx, my);
         viewerState.cursorUm = [wx, wy];
-        viewerState.hoverCell = pickCellAt(wx, wy);
         if (viewerState.dragging) {
           const dpr = viewerState.dpr;
           viewerState.ox += (ev.clientX - viewerState.lastX) * dpr;
           viewerState.oy += (ev.clientY - viewerState.lastY) * dpr;
           viewerState.lastX = ev.clientX;
           viewerState.lastY = ev.clientY;
+          markInteraction();
+          requestViewerFrame(true);
+        } else {
+          viewerState.hoverCell = pickCellAt(wx, wy);
+          requestViewerFrame(false);
         }
-        drawViewer();
       });
       canvas.addEventListener("mouseleave", () => {
         viewerState.cursorUm = null;
         viewerState.hoverCell = null;
-        updateHud();
+        requestViewerFrame(false);
       });
       canvas.addEventListener("dblclick", (ev) => {
         ev.preventDefault();
@@ -1604,35 +1829,14 @@ _TEMPLATE = r"""<!DOCTYPE html>
         drawViewer();
       });
 
-      if (viewerKeyHandler) window.removeEventListener("keydown", viewerKeyHandler);
-      viewerKeyHandler = (ev) => {
-        if (activeTab !== "viewer") return;
-        const tag = (ev.target && ev.target.tagName) || "";
-        if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-        if (ev.key === "f" || ev.key === "F") { ev.preventDefault(); toggleViewerFullscreen(); }
-        else if (ev.key === "0" || ev.key === "r" || ev.key === "R") { fitViewer(); drawViewer(); }
-        else if (ev.key === "g" || ev.key === "G") {
-          viewerState.showGrid = !viewerState.showGrid;
-          const g = el("togGrid");
-          if (g) g.classList.toggle("on", viewerState.showGrid);
-          drawViewer();
-        }
-      };
-      window.addEventListener("keydown", viewerKeyHandler);
-
-      document.addEventListener("fullscreenchange", () => {
-        syncFullscreenButton();
-        resizeViewerCanvas();
-        fitViewer();
-        drawViewer();
-      });
+      bindViewerGlobals();
 
       if (viewerResizeObs) viewerResizeObs.disconnect();
       const wrap = el("edaCanvasWrap");
       if (wrap && window.ResizeObserver) {
         viewerResizeObs = new ResizeObserver(() => {
           resizeViewerCanvas();
-          drawViewer();
+          requestViewerFrame(true);
         });
         viewerResizeObs.observe(wrap);
       }
@@ -1644,25 +1848,76 @@ _TEMPLATE = r"""<!DOCTYPE html>
       syncFullscreenButton();
     }
 
+    // Window/document listeners are bound once (re-rendering the viewer used
+    // to add another copy each time, multiplying redraws on fullscreen/mouseup).
+    function bindViewerGlobals() {
+      if (viewerRT.globalBound) return;
+      viewerRT.globalBound = true;
+      window.addEventListener("mouseup", () => {
+        if (!viewerState.dragging) return;
+        viewerState.dragging = false;
+        const c = el("layoutCanvas");
+        if (c) c.classList.remove("panning");
+        markInteraction();
+      });
+      window.addEventListener("keydown", (ev) => {
+        if (activeTab !== "viewer" || !el("layoutCanvas")) return;
+        const tag = (ev.target && ev.target.tagName) || "";
+        if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+        if (ev.key === "f" || ev.key === "F") { ev.preventDefault(); toggleViewerFullscreen(); }
+        else if (ev.key === "0" || ev.key === "r" || ev.key === "R") { fitViewer(); drawViewer(); }
+        else if (ev.key === "g" || ev.key === "G") {
+          viewerState.showGrid = !viewerState.showGrid;
+          const g = el("togGrid");
+          if (g) g.classList.toggle("on", viewerState.showGrid);
+          drawViewer();
+        }
+      });
+      document.addEventListener("fullscreenchange", () => {
+        if (!el("layoutCanvas")) return;
+        syncFullscreenButton();
+        resizeViewerCanvas();
+        fitViewer();
+        drawViewer();
+      });
+    }
+
+    function readLayoutView(r, stage) {
+      // Embedded stage JSON lives in its own <script type="application/json">
+      // block and is parsed only when that stage is first opened.
+      r._layoutCache = r._layoutCache || {};
+      if (r._layoutCache[stage]) return r._layoutCache[stage];
+      const embedded = r._layout_embedded || {};
+      if (embedded[stage]) return (r._layoutCache[stage] = embedded[stage]);
+      const ids = r._layout_embedded_ids || {};
+      const node = ids[stage] && document.getElementById(ids[stage]);
+      if (node) {
+        try {
+          return (r._layoutCache[stage] = JSON.parse(node.textContent));
+        } catch (_) { return null; }
+      }
+      return null;
+    }
+
     async function loadViewerData(r) {
       const note = el("viewerNote");
-      const embedded = (r && r._layout_embedded) || {};
       const stage = viewerState.stage;
-      if (embedded[stage]) {
-        viewerState.data = embedded[stage];
-        if (note) {
-          note.textContent = `Embedded ${stage} layout · metals above cells · F fullscreen · 0/R fit · G grid`;
+      viewerState.hoverCell = null;
+      viewerRT.scene = null;
+      viewerRT.sceneDirty = true;
+      const tips = "metals above cells · F fullscreen · 0/R fit · G grid";
+      const setData = (data, source) => {
+        viewerState.data = data;
+        const P = prepareLayout(data);
+        let msg = `${source} ${stage} layout · ${P.nc} cells · ${P.nsegs} segments · ${tips}`;
+        if (data.truncated_segments) {
+          msg = `⚠ Routing truncated to ${P.nsegs} segments (raise report.layout_max_segments). ` + msg;
         }
+        if (note) note.textContent = msg;
         updateHud();
-        return;
-      }
-      // Fallback: routing embed when stage missing
-      if (embedded.routing && stage === "routing") {
-        viewerState.data = embedded.routing;
-        if (note) note.textContent = "Embedded routing layout · F fullscreen · 0/R fit · G grid";
-        updateHud();
-        return;
-      }
+      };
+      const local = readLayoutView(r, stage);
+      if (local) { setData(local, "Embedded"); return; }
 
       const views = r._layout_views || {};
       let url = views[stage] || (stage === "routing" ? r._layout_view : null);
@@ -1676,10 +1931,13 @@ _TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
       try {
+        if (note) note.textContent = `Loading ${url} …`;
         const resp = await fetch(url);
         if (!resp.ok) throw new Error("HTTP " + resp.status);
-        viewerState.data = await resp.json();
-        if (note) note.textContent = `Loaded ${url} · metals above cells · F fullscreen · 0/R fit · G grid`;
+        const data = await resp.json();
+        r._layoutCache = r._layoutCache || {};
+        r._layoutCache[stage] = data;
+        setData(data, `Loaded ${url} ·`);
       } catch (err) {
         viewerState.data = null;
         const isFile = location.protocol === "file:";
@@ -1705,7 +1963,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
       const W = canvas.width, H = canvas.height;
       const sx = (W - 2 * pad) / spanX;
       const sy = (H - 2 * pad) / spanY;
-      viewerState.scale = Math.min(sx, sy);
+      viewerState.scale = Math.max(1e-9, Math.min(sx, sy));
       viewerState._fitScale = viewerState.scale / viewerState.dpr;
       // Center die in the canvas (wide panels left a tiny left-aligned die before).
       const drawW = spanX * viewerState.scale;
@@ -1721,163 +1979,358 @@ _TEMPLATE = r"""<!DOCTYPE html>
       ];
     }
 
+    // ---- frame scheduling ------------------------------------------------
+    function markInteraction() {
+      viewerRT.interacting = true;
+      clearTimeout(viewerRT.idleTimer);
+      viewerRT.idleTimer = setTimeout(() => {
+        viewerRT.interacting = false;
+        requestViewerFrame(true);
+      }, 140);
+    }
+
+    function requestViewerFrame(viewChanged) {
+      if (viewChanged) viewerRT.viewChanged = true;
+      if (viewerRT.raf) return;
+      viewerRT.raf = requestAnimationFrame(() => {
+        viewerRT.raf = 0;
+        viewerFrame();
+      });
+    }
+
+    // Full redraw (settings / data changed): re-render the scene now.
     function drawViewer() {
+      viewerRT.sceneDirty = true;
+      viewerFrame();
+    }
+
+    function sceneCovers() {
+      // True when the cached scene, at the same zoom, still covers the canvas.
+      const sv = viewerRT.sceneView;
+      const canvas = el("layoutCanvas");
+      if (!viewerRT.scene || !sv || !canvas) return false;
+      if (Math.abs(sv.scale - viewerState.scale) > 1e-9 * sv.scale) return false;
+      const dx = viewerState.ox - sv.ox, dy = viewerState.oy - sv.oy;
+      return Math.abs(dx) <= sv.m && Math.abs(dy) <= sv.my;
+    }
+
+    function viewerFrame() {
       const canvas = el("layoutCanvas");
       if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      const W = canvas.width, H = canvas.height;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, W, H);
-      ctx.fillStyle = "#05080c";
-      ctx.fillRect(0, 0, W, H);
-      const data = viewerState.data;
-      const readout = el("viewerReadout");
-      if (!data) {
+      if (!viewerState.data) {
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = "#05080c";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        const readout = el("viewerReadout");
         if (readout) readout.textContent = "No layout data";
         updateHud();
         return;
       }
-      const die = data.die_area || [0, 0, 100, 100];
+      let render = viewerRT.sceneDirty || !viewerRT.scene;
+      if (!render && viewerRT.viewChanged && !sceneCovers()) {
+        // Cheap scenes re-render every frame; heavy ones (by item count, since
+        // JS timing misses deferred rasterisation) stretch the cached
+        // bitmap while the user is dragging/zooming and re-render on pause.
+        const sv = viewerRT.sceneView;
+        const k = viewerState.scale / sv.scale;
+        render = !viewerRT.interacting || viewerRT.lastCost < HEAVY_SCENE_ITEMS || k > 3 || k < 1 / 3;
+      }
+      if (!render && !viewerRT.interacting && viewerRT.viewChanged) {
+        // Interaction ended: sharpen if the cached scene is scaled.
+        const sv = viewerRT.sceneView;
+        render = Math.abs(sv.scale - viewerState.scale) > 1e-9 * sv.scale;
+      }
+      if (render) renderScene();
+      viewerRT.viewChanged = false;
+      composeViewer();
+    }
 
-      // Grid (under everything)
+    // ---- scene rendering -------------------------------------------------
+    function renderScene() {
+      const t0 = performance.now();
+      const canvas = el("layoutCanvas");
+      const data = viewerState.data;
+      const P = prepareLayout(data);
+      const W = canvas.width, H = canvas.height;
+      const m = Math.round(W * SCENE_MARGIN), my = Math.round(H * SCENE_MARGIN);
+      let scene = viewerRT.scene;
+      if (!scene || scene.width !== W + 2 * m || scene.height !== H + 2 * my) {
+        scene = document.createElement("canvas");
+        scene.width = W + 2 * m;
+        scene.height = H + 2 * my;
+      }
+      const ctx = scene.getContext("2d");
+      const s = viewerState.scale, dpr = viewerState.dpr;
+      const ox = viewerState.ox + m, oy = viewerState.oy + my;
+      const px = 1 / s;               // one device pixel in µm
+      const cssPxPerUm = s / dpr;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#05080c";
+      ctx.fillRect(0, 0, scene.width, scene.height);
+      // World → scene transform (y up).
+      ctx.setTransform(s, 0, 0, -s, ox, oy);
+      const qx0 = -ox / s, qx1 = (scene.width - ox) / s;
+      const qy0 = (oy - scene.height) / s, qy1 = oy / s;
+      const die = P.die;
+
+      // Grid (under everything), only lines inside the visible window.
       if (viewerState.showGrid) {
         const span = Math.max(die[2] - die[0], die[3] - die[1]);
         let step = 10;
         if (span < 30) step = 2;
         else if (span < 80) step = 5;
         else if (span > 200) step = 20;
-        ctx.lineWidth = Math.max(1, viewerState.dpr * 0.6);
-        for (let x = Math.ceil(die[0] / step) * step; x <= die[2]; x += step) {
-          const major = Math.abs(x / step) % 5 < 1e-9;
-          ctx.strokeStyle = major ? "rgba(70,90,110,0.45)" : "rgba(40,55,70,0.35)";
-          const [a, b] = [worldToCanvas(x, die[1]), worldToCanvas(x, die[3])];
-          ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+        while (step * cssPxPerUm < 6) step *= 5;  // never draw a solid wash
+        const minor = new Path2D(), major = new Path2D();
+        const gx0 = Math.max(die[0], qx0), gx1 = Math.min(die[2], qx1);
+        const gy0 = Math.max(die[1], qy0), gy1 = Math.min(die[3], qy1);
+        for (let x = Math.ceil(gx0 / step) * step; x <= gx1; x += step) {
+          const p = Math.abs(Math.round(x / step)) % 5 === 0 ? major : minor;
+          p.moveTo(x, gy0); p.lineTo(x, gy1);
         }
-        for (let y = Math.ceil(die[1] / step) * step; y <= die[3]; y += step) {
-          const major = Math.abs(y / step) % 5 < 1e-9;
-          ctx.strokeStyle = major ? "rgba(70,90,110,0.45)" : "rgba(40,55,70,0.35)";
-          const [a, b] = [worldToCanvas(die[0], y), worldToCanvas(die[2], y)];
-          ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+        for (let y = Math.ceil(gy0 / step) * step; y <= gy1; y += step) {
+          const p = Math.abs(Math.round(y / step)) % 5 === 0 ? major : minor;
+          p.moveTo(gx0, y); p.lineTo(gx1, y);
         }
+        ctx.lineWidth = Math.max(1, dpr * 0.6) * px;
+        ctx.strokeStyle = "rgba(40,55,70,0.35)"; ctx.stroke(minor);
+        ctx.strokeStyle = "rgba(70,90,110,0.45)"; ctx.stroke(major);
       }
 
       // Die outline
-      const [x0, y0] = worldToCanvas(die[0], die[1]);
-      const [x1, y1] = worldToCanvas(die[2], die[3]);
       ctx.strokeStyle = "#9eb4c8";
-      ctx.lineWidth = 1.5 * viewerState.dpr;
-      ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+      ctx.lineWidth = 1.5 * dpr * px;
+      ctx.strokeRect(die[0], die[1], die[2] - die[0], die[3] - die[1]);
 
-      // Cells / buffers (under metals)
+      // Cells: direct fillRect (fastest to rasterise), fill colour switched
+      // only when the class changes; outlines (batched paths) only when
+      // cells are big enough to see them.
       let cellCount = 0;
-      const hoverName = viewerState.hoverCell ? viewerState.hoverCell.name : null;
-      ctx.globalAlpha = viewerState.cellOpacity;
-      (data.cells || []).forEach(c => {
-        const isBuf = !!c.is_buffer;
-        if (isBuf && !viewerState.showBuffers) return;
-        if (!isBuf && !viewerState.showCells) return;
-        cellCount += 1;
-        const p0 = worldToCanvas(c.x, c.y);
-        const p1 = worldToCanvas(c.x + c.w, c.y + c.h);
-        const x = Math.min(p0[0], p1[0]), y = Math.min(p0[1], p1[1]);
-        const w = Math.abs(p1[0] - p0[0]), h = Math.abs(p1[1] - p0[1]);
-        const hovered = hoverName && c.name === hoverName;
-        ctx.fillStyle = hovered ? (isBuf ? "#ffc45c" : "#5a7fa0") : (isBuf ? "#e8a33d" : "#3d5168");
-        ctx.strokeStyle = hovered ? "#ffe08a" : (isBuf ? "#8a5c10" : "#1c2836");
-        ctx.lineWidth = (hovered ? 1.4 : 0.5) * viewerState.dpr;
-        ctx.fillRect(x, y, w, h);
-        ctx.strokeRect(x, y, w, h);
-      });
-      ctx.globalAlpha = 1;
-
-      // Chip I/O ports on die boundary
-      if (viewerState.showPorts) {
-        ctx.fillStyle = "#f0f4f8";
-        (data.ports || []).forEach(p => {
-          const [px, py] = worldToCanvas(p.x, p.y);
-          const s = 3 * viewerState.dpr;
-          ctx.fillRect(px - s, py - s, s * 2, s * 2);
+      const rowPx = 2.72 * s;
+      const outline = rowPx >= 6;
+      if (viewerState.showCells || viewerState.showBuffers) {
+        const paths = outline ? [new Path2D(), new Path2D(), new Path2D(), new Path2D()] : null;
+        const used = [false, false, false, false];
+        const ord = P.cellTiles.order, cls = P.cls, cx = P.cx, cy = P.cy, cw = P.cw, ch = P.ch;
+        const showC = viewerState.showCells, showB = viewerState.showBuffers;
+        let curK = -1;
+        ctx.globalAlpha = viewerState.cellOpacity;
+        forTiles(P.cellTiles, qx0, qy0, qx1, qy1, (a, b) => {
+          for (let j = a; j < b; j++) {
+            const i = ord[j];
+            const k = cls[i];
+            if (k === 1 ? !showB : !showC) continue;
+            const x = cx[i], y = cy[i];
+            if (x > qx1 || y > qy1 || x + cw[i] < qx0 || y + ch[i] < qy0) continue;
+            if (k !== curK) { ctx.fillStyle = CELL_STYLES[k].fill; curK = k; }
+            ctx.fillRect(x, y, cw[i], ch[i]);
+            if (outline) paths[k].rect(x, y, cw[i], ch[i]);
+            used[k] = true;
+            cellCount++;
+          }
         });
+        if (outline) {
+          ctx.lineWidth = 0.5 * dpr * px;
+          for (let k = 0; k < 4; k++) {
+            if (!used[k]) continue;
+            ctx.strokeStyle = CELL_STYLES[k].stroke;
+            ctx.stroke(paths[k]);
+          }
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      // Chip I/O ports
+      if (viewerState.showPorts && P.ports.length) {
+        const sz = 3 * dpr * px;
+        const path = new Path2D();
+        for (const [x, y] of P.ports) path.rect(x - sz, y - sz, 2 * sz, 2 * sz);
+        ctx.fillStyle = "#f0f4f8";
+        ctx.fill(path);
       }
 
       // Power straps (under signal metals)
-      (data.power_segments || []).forEach(seg => {
-        const net = seg.net || "VPWR";
-        if (net === "VPWR" && !viewerState.showVdd) return;
-        if (net === "VGND" && !viewerState.showVss) return;
-        const a = worldToCanvas(seg.x1, seg.y1);
-        const b = worldToCanvas(seg.x2, seg.y2);
-        ctx.strokeStyle = POWER_COLORS[net] || "#aaaaaa";
-        ctx.lineWidth = 2.4 * viewerState.dpr;
+      if (P.power.length) {
+        const byNet = new Map();
+        for (const [net, x1, y1, x2, y2] of P.power) {
+          if (net === "VPWR" && !viewerState.showVdd) continue;
+          if (net === "VGND" && !viewerState.showVss) continue;
+          let path = byNet.get(net);
+          if (!path) { path = new Path2D(); byNet.set(net, path); }
+          path.moveTo(x1, y1); path.lineTo(x2, y2);
+        }
         ctx.globalAlpha = 0.9;
-        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+        ctx.lineWidth = 2.4 * dpr * px;
+        for (const [net, path] of byNet) {
+          ctx.strokeStyle = POWER_COLORS[net] || "#aaaaaa";
+          ctx.stroke(path);
+        }
         ctx.globalAlpha = 1;
-      });
-
-      // Signal metals ABOVE cells / power
-      (data.segments || []).forEach(seg => {
-        const layer = seg.layer || "met1";
-        if (viewerState.layers[layer] === false) return;
-        const a = worldToCanvas(seg.x1, seg.y1);
-        const b = worldToCanvas(seg.x2, seg.y2);
-        ctx.strokeStyle = LAYER_COLORS[layer] || "#9aa5b1";
-        ctx.lineWidth = 1.35 * viewerState.dpr;
-        ctx.globalAlpha = viewerState.metalOpacity;
-        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
-        ctx.globalAlpha = 1;
-      });
-
-      // Cell pins + names (above metals so they stay readable)
-      if (viewerState.showPins) {
-        const umPerPx = viewerState.dpr / Math.max(viewerState.scale, 1e-9);
-        const showNames = viewerState.showPinNames && umPerPx < 0.35;
-        const fontPx = Math.max(8, Math.min(12, 11 * viewerState.dpr));
-        ctx.font = `${fontPx}px IBM Plex Mono, Consolas, monospace`;
-        ctx.textBaseline = "bottom";
-        (data.cells || []).forEach(c => {
-          const isBuf = !!c.is_buffer;
-          if (isBuf && !viewerState.showBuffers) return;
-          if (!isBuf && !viewerState.showCells) return;
-          const pins = c.pins || [];
-          const forcePins = hoverName && c.name === hoverName;
-          pins.forEach(pin => {
-            if (pin.is_power && !viewerState.showPowerPins && !forcePins) return;
-            const [px, py] = worldToCanvas(pin.x, pin.y);
-            const dir = (pin.direction || "input").toLowerCase();
-            const col = pin.is_clock ? "#e8a33d" : (dir === "output" ? "#7fc97f" : (pin.is_power ? "#e0674f" : "#5ec8d8"));
-            const r = (forcePins ? 3.2 : 2.2) * viewerState.dpr;
-            ctx.fillStyle = col;
-            ctx.beginPath();
-            ctx.arc(px, py, r, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = "#0a1018";
-            ctx.lineWidth = 0.8 * viewerState.dpr;
-            ctx.stroke();
-            if (showNames || forcePins) {
-              ctx.fillStyle = "#f0f4f8";
-              ctx.fillText(pin.name, px + 3 * viewerState.dpr, py - 2 * viewerState.dpr);
-            }
-          });
-        });
       }
 
-      // Hover halo on top
-      if (viewerState.hoverCell) {
-        const c = viewerState.hoverCell;
+      // Signal metals ABOVE cells / power. Segments are batched into
+      // paths of at most SEG_CHUNK subpaths: one giant path per layer is
+      // slow to rasterise, one draw call per segment is slow in JS.
+      // Sub-pixel segments are skipped when zoomed out.
+      let segCount = 0;
+      const minLen = 0.35 * px;
+      ctx.globalAlpha = viewerState.metalOpacity;
+      ctx.lineWidth = (cssPxPerUm < 1 ? 1.0 : 1.35) * dpr * px;
+      const hw = ctx.lineWidth / 2;
+      // Zoomed out: segments are a few px, batched stroked paths win.
+      // Zoomed in: Manhattan segments as fillRect rasterise much faster.
+      const rectMode = cssPxPerUm >= 1;
+      for (const lay of P.layers) {
+        if (viewerState.layers[lay.layer] === false) continue;
+        const xy = lay.xy, ord = lay.tiles.order;
+        ctx.strokeStyle = LAYER_COLORS[lay.layer] || "#9aa5b1";
+        ctx.fillStyle = ctx.strokeStyle;
+        let path = new Path2D(), inPath = 0;
+        forTiles(lay.tiles, qx0, qy0, qx1, qy1, (a, b) => {
+          for (let j = a; j < b; j++) {
+            const o = ord[j] * 4;
+            const x1 = xy[o], y1 = xy[o + 1], x2 = xy[o + 2], y2 = xy[o + 3];
+            if ((x1 < qx0 && x2 < qx0) || (x1 > qx1 && x2 > qx1) || (y1 < qy0 && y2 < qy0) || (y1 > qy1 && y2 > qy1)) continue;
+            if (Math.abs(x2 - x1) + Math.abs(y2 - y1) < minLen) continue;
+            if (rectMode && (x1 === x2 || y1 === y2)) {
+              // Manhattan segment: filled rectangle (fast raster path).
+              const lx = x1 < x2 ? x1 : x2, ly = y1 < y2 ? y1 : y2;
+              ctx.fillRect(lx - hw, ly - hw, Math.abs(x2 - x1) + 2 * hw, Math.abs(y2 - y1) + 2 * hw);
+            } else {
+              path.moveTo(x1, y1); path.lineTo(x2, y2);
+              if (++inPath >= SEG_CHUNK) { ctx.stroke(path); path = new Path2D(); inPath = 0; }
+            }
+            segCount++;
+          }
+        });
+        if (inPath) ctx.stroke(path);
+      }
+      ctx.globalAlpha = 1;
+
+      // Pins (level of detail: only once cells are a few pixels tall).
+      let pinCount = 0;
+      const pinsHidden = viewerState.showPins && cssPxPerUm < PIN_MIN_PX_PER_UM;
+      const labels = [];
+      if (viewerState.showPins && !pinsHidden) {
+        const r = 2.2 * dpr * px;
+        const paths = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];
+        const ord = P.pinTiles.order;
+        const wantNames = viewerState.showPinNames && cssPxPerUm >= PIN_NAME_MIN_PX_PER_UM;
+        // Count first: many pins -> filled squares (cheap), few -> outlined dots.
+        const vis = [];
+        forTiles(P.pinTiles, qx0, qy0, qx1, qy1, (a, b) => {
+          for (let j = a; j < b; j++) {
+            const p = ord[j];
+            if (P.pkind[p] === 3 && !viewerState.showPowerPins) continue;
+            if (!cellVisible(P.cls[P.pcell[p]])) continue;
+            const x = P.px[p], y = P.py[p];
+            if (x < qx0 || x > qx1 || y < qy0 || y > qy1) continue;
+            vis.push(p);
+          }
+        });
+        pinCount = vis.length;
+        if (pinCount > 3000) {
+          for (let k = 0; k < 4; k++) {
+            ctx.fillStyle = PIN_KIND_COLORS[k];
+            for (const p of vis) if (P.pkind[p] === k) ctx.fillRect(P.px[p] - r, P.py[p] - r, 2 * r, 2 * r);
+          }
+        } else {
+          for (const p of vis) {
+            const x = P.px[p], y = P.py[p];
+            paths[P.pkind[p]].moveTo(x + r, y);
+            paths[P.pkind[p]].arc(x, y, r, 0, Math.PI * 2);
+          }
+          ctx.lineWidth = 0.8 * dpr * px;
+          ctx.strokeStyle = "#0a1018";
+          for (let k = 0; k < 4; k++) {
+            ctx.fillStyle = PIN_KIND_COLORS[k];
+            ctx.fill(paths[k]);
+            ctx.stroke(paths[k]);
+          }
+        }
+        if (wantNames) for (let i = 0; i < vis.length && labels.length < MAX_PIN_LABELS; i++) labels.push(vis[i]);
+        if (labels.length) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          const fontPx = Math.max(8, Math.min(12, 11 * dpr));
+          ctx.font = `${fontPx}px IBM Plex Mono, Consolas, monospace`;
+          ctx.textBaseline = "bottom";
+          ctx.fillStyle = "#f0f4f8";
+          for (const p of labels) {
+            ctx.fillText(P.pname[p], ox + P.px[p] * s + 3 * dpr, oy - P.py[p] * s - 2 * dpr);
+          }
+        }
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+      viewerRT.scene = scene;
+      viewerRT.sceneView = { ox: viewerState.ox, oy: viewerState.oy, scale: s, m, my };
+      viewerRT.sceneDirty = false;
+      viewerRT.stats = { cells: cellCount, segs: segCount, pins: pinCount, pinsHidden };
+      viewerRT.lastRenderMs = performance.now() - t0;
+      viewerRT.lastCost = cellCount + segCount + pinCount;
+    }
+
+    // ---- compose: cached scene + hover overlay ----------------------------
+    function composeViewer() {
+      const canvas = el("layoutCanvas");
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      const sv = viewerRT.sceneView;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#05080c";
+      ctx.fillRect(0, 0, W, H);
+      if (viewerRT.scene && sv) {
+        const k = viewerState.scale / sv.scale;
+        const dx = viewerState.ox - (sv.ox + sv.m) * k;
+        const dy = viewerState.oy - (sv.oy + sv.my) * k;
+        ctx.imageSmoothingEnabled = k < 1;
+        ctx.drawImage(viewerRT.scene, dx, dy, viewerRT.scene.width * k, viewerRT.scene.height * k);
+        ctx.imageSmoothingEnabled = true;
+      }
+      const dpr = viewerState.dpr;
+      const c = viewerState.hoverCell;
+      if (c) {
         const p0 = worldToCanvas(c.x, c.y);
         const p1 = worldToCanvas(c.x + c.w, c.y + c.h);
         const x = Math.min(p0[0], p1[0]), y = Math.min(p0[1], p1[1]);
         const w = Math.abs(p1[0] - p0[0]), h = Math.abs(p1[1] - p0[1]);
-        ctx.strokeStyle = "#ffe08a";
-        ctx.lineWidth = 2.2 * viewerState.dpr;
-        ctx.strokeRect(x - 2, y - 2, w + 4, h + 4);
-        ctx.fillStyle = "rgba(255, 224, 138, 0.12)";
+        ctx.fillStyle = c.is_buffer ? "rgba(255, 196, 92, 0.35)" : "rgba(255, 224, 138, 0.18)";
         ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = "#ffe08a";
+        ctx.lineWidth = 2.2 * dpr;
+        const g = 2 * dpr;
+        ctx.strokeRect(x - g, y - g, w + 2 * g, h + 2 * g);
+        // Pins of the hovered cell are always shown, with names.
+        if (viewerState.showPins) {
+          const fontPx = Math.max(8, Math.min(12, 11 * dpr));
+          ctx.font = `${fontPx}px IBM Plex Mono, Consolas, monospace`;
+          ctx.textBaseline = "bottom";
+          for (const pin of (c.pins || [])) {
+            const [px, py] = worldToCanvas(pin.x, pin.y);
+            const dir = String(pin.direction || "input").toLowerCase();
+            const k = pin.is_power ? 3 : (pin.is_clock ? 2 : (dir === "output" ? 1 : 0));
+            ctx.fillStyle = PIN_KIND_COLORS[k];
+            ctx.beginPath();
+            ctx.arc(px, py, 3.2 * dpr, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = "#0a1018";
+            ctx.lineWidth = 0.8 * dpr;
+            ctx.stroke();
+            ctx.fillStyle = "#f0f4f8";
+            ctx.fillText(pin.name, px + 3 * dpr, py - 2 * dpr);
+          }
+        }
       }
-
-      const layersOn = Object.entries(viewerState.layers).filter(([, on]) => on).map(([k]) => k);
+      const readout = el("viewerReadout");
       if (readout) {
-        readout.textContent = `${cellCount} cells · ${(data.segments || []).length} segs · ${layersOn.join(",") || "no layers"} · pins ${viewerState.showPins ? "on" : "off"}`;
+        const st = viewerRT.stats;
+        const layersOn = Object.entries(viewerState.layers).filter(([, on]) => on).map(([k]) => k);
+        const pinTxt = !viewerState.showPins ? "off" : (st.pinsHidden ? "zoom in" : String(st.pins));
+        const txt = `${st.cells} cells · ${st.segs} segs in view · ${layersOn.join(",") || "no layers"} · pins ${pinTxt}`;
+        if (readout.textContent !== txt) readout.textContent = txt;
       }
       updateHud();
     }

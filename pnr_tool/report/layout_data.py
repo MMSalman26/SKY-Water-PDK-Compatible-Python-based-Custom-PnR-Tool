@@ -20,6 +20,13 @@ STAGE_VIEW_FILES = {
 _POWER_PIN_USES = frozenset({"POWER", "GROUND"})
 _POWER_PIN_NAMES = frozenset({"VGND", "VPWR", "VNB", "VPB", "VDD", "VSS", "VPWRA", "VGNDA"})
 _STRENGTH_RE = re.compile(r"_(\d+)$")
+# Coordinates are written with 0.1 nm resolution (sky130 grid is 5 nm); full
+# float repr roughly doubled the JSON size of large designs.
+_COORD_DIGITS = 4
+
+
+def _r(v: Any) -> float:
+    return round(float(v), _COORD_DIGITS)
 
 
 def _parse_cell_meta(cell_type: str) -> Dict[str, Any]:
@@ -132,8 +139,8 @@ def _cell_pins(
                     "use": use,
                     "is_clock": bool(pinfo.get("is_clock")),
                     "is_power": is_power,
-                    "x": ox + lx,
-                    "y": oy + ly,
+                    "x": _r(ox + lx),
+                    "y": _r(oy + ly),
                 }
             )
 
@@ -169,10 +176,10 @@ def build_layout_view(
         cells.append(
             {
                 "name": name,
-                "x": ox,
-                "y": oy,
-                "w": w,
-                "h": h,
+                "x": _r(ox),
+                "y": _r(oy),
+                "w": _r(w),
+                "h": _r(h),
                 "is_buffer": name in buffers,
                 "physical": phy,
                 "cell_type": meta["cell_type"],
@@ -186,7 +193,7 @@ def build_layout_view(
     ports: List[Dict[str, Any]] = []
     for pname, xy in (design.meta.get("port_positions") or {}).items():
         try:
-            ports.append({"name": str(pname), "x": float(xy[0]), "y": float(xy[1])})
+            ports.append({"name": str(pname), "x": _r(xy[0]), "y": _r(xy[1])})
         except (TypeError, ValueError, IndexError):
             continue
 
@@ -203,10 +210,10 @@ def build_layout_view(
                     segments.append(
                         {
                             "layer": str(seg["layer"]),
-                            "x1": float(seg["x1"]),
-                            "y1": float(seg["y1"]),
-                            "x2": float(seg["x2"]),
-                            "y2": float(seg["y2"]),
+                            "x1": _r(seg["x1"]),
+                            "y1": _r(seg["y1"]),
+                            "x2": _r(seg["x2"]),
+                            "y2": _r(seg["y2"]),
                             "role": str(seg.get("role", "global")),
                             "net": None,
                         }
@@ -227,10 +234,10 @@ def build_layout_view(
                     {
                         "net": str(seg.get("net", "VPWR")),
                         "layer": str(seg["layer"]),
-                        "x1": float(seg["x1"]),
-                        "y1": float(seg["y1"]),
-                        "x2": float(seg["x2"]),
-                        "y2": float(seg["y2"]),
+                        "x1": _r(seg["x1"]),
+                        "y1": _r(seg["y1"]),
+                        "x2": _r(seg["x2"]),
+                        "y2": _r(seg["y2"]),
                         "role": str(seg.get("role", "strap")),
                     }
                 )
@@ -271,11 +278,12 @@ def write_layout_view(
     payload = build_layout_view(design, stage=stage, config=config)
 
     path = out_dir / STAGE_VIEW_FILES[stage]
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    text = json.dumps(payload, separators=(",", ":"))
+    path.write_text(text, encoding="utf-8")
 
     # Always keep canonical name pointing at the richest available stage.
-    if stage == "routing":
-        (out_dir / LAYOUT_VIEW_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    if stage == "routing" and STAGE_VIEW_FILES[stage] != LAYOUT_VIEW_FILE:
+        (out_dir / LAYOUT_VIEW_FILE).write_text(text, encoding="utf-8")
     return path
 
 
