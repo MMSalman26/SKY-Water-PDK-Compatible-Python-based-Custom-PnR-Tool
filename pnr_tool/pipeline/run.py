@@ -84,7 +84,10 @@ def eco_route(design: DesignObject, config: Dict[str, Any], router: RoutingAlgor
     except ImportError:
         route_nets = None
     if route_nets is not None:
-        return route_nets(design, config, list(nets))
+        try:
+            return route_nets(design, config, list(nets))
+        except Exception as exc:  # incremental router failed: fall back to a full re-route
+            print(f"ECO routing: incremental router failed ({exc!r}); re-routing the whole design")
     return router.execute(design, config)
 
 
