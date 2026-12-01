@@ -222,15 +222,36 @@ def _gamma(overflow: float, bin_w: float) -> float:
     return 4.0 * bin_w * (10.0 ** k)
 
 
+_STARTS_CACHE: List[Any] = [None, None]
+
+
+def _net_max_min(c: np.ndarray, nid: np.ndarray, n_nets: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-net max/min of ``c``. Members are stored net by net, so a segmented
+    reduceat replaces the much slower ``np.maximum.at`` (max/min are exact,
+    the result is identical)."""
+    starts = None
+    if _STARTS_CACHE[0] is nid:
+        starts = _STARTS_CACHE[1]
+    elif len(nid) and n_nets and bool(np.all(nid[1:] >= nid[:-1])) and int(nid[-1]) == n_nets - 1:
+        starts = np.flatnonzero(np.r_[True, nid[1:] != nid[:-1]])
+        if len(starts) != n_nets:
+            starts = None
+        _STARTS_CACHE[0], _STARTS_CACHE[1] = nid, starts
+    if starts is None:
+        cmax = np.full(n_nets, -np.inf)
+        cmin = np.full(n_nets, np.inf)
+        np.maximum.at(cmax, nid, c)
+        np.minimum.at(cmin, nid, c)
+        return cmax, cmin
+    return np.maximum.reduceat(c, starts), np.minimum.reduceat(c, starts)
+
+
 def _wa_grad(
     coord: np.ndarray, mem: np.ndarray, nid: np.ndarray, n_nets: int, gamma: float
 ) -> Tuple[np.ndarray, float]:
     """Weighted-average wirelength along one axis and its gradient."""
     c = coord[mem]
-    cmax = np.full(n_nets, -np.inf)
-    cmin = np.full(n_nets, np.inf)
-    np.maximum.at(cmax, nid, c)
-    np.minimum.at(cmin, nid, c)
+    cmax, cmin = _net_max_min(c, nid, n_nets)
     a = np.exp((c - cmax[nid]) / gamma)
     b = np.exp((cmin[nid] - c) / gamma)
     sa = np.bincount(nid, weights=a, minlength=n_nets)
@@ -250,10 +271,7 @@ def _hpwl(v: np.ndarray, n: int, fx: np.ndarray, fy: np.ndarray, mem: np.ndarray
     total = 0.0
     for coord in (np.concatenate([v[:n], fx]), np.concatenate([v[n:], fy])):
         c = coord[mem]
-        cmax = np.full(n_nets, -np.inf)
-        cmin = np.full(n_nets, np.inf)
-        np.maximum.at(cmax, nid, c)
-        np.minimum.at(cmin, nid, c)
+        cmax, cmin = _net_max_min(c, nid, n_nets)
         total += float(np.sum(cmax - cmin))
     return total
 
@@ -292,11 +310,15 @@ class _Density:
         x1 = (cx + self.ew / 2 - self.minx) / self.bw
         y0 = (cy - self.eh / 2 - self.miny) / self.bh
         y1 = (cy + self.eh / 2 - self.miny) / self.bh
-        rho = np.zeros((m, m))
         ix0 = np.clip(np.floor(x0).astype(int), 0, m - 1)
         iy0 = np.clip(np.floor(y0).astype(int), 0, m - 1)
         span_x = int(np.max(np.ceil(x1) - np.floor(x0))) + 1
         span_y = int(np.max(np.ceil(y1) - np.floor(y0))) + 1
+        # Collect every (bin, charge) contribution in the order the original
+        # nested np.add.at loop applied them, then accumulate with a single
+        # bincount: same additions in the same order per bin, bit-identical.
+        flat: List[np.ndarray] = []
+        wts: List[np.ndarray] = []
         for dx in range(span_x):
             bx = ix0 + dx
             ox = np.clip(np.minimum(x1, bx + 1) - np.maximum(x0, bx), 0, None)
@@ -307,8 +329,12 @@ class _Density:
                 ok = okx & (by < m) & (oy > 0)
                 if not np.any(ok):
                     continue
-                np.add.at(rho, (bx[ok], by[ok]), ox[ok] * oy[ok] * self.bin_area * self.scale[ok])
-        return rho
+                flat.append(bx[ok] * m + by[ok])
+                wts.append(ox[ok] * oy[ok] * self.bin_area * self.scale[ok])
+        if not flat:
+            return np.zeros((m, m))
+        rho = np.bincount(np.concatenate(flat), weights=np.concatenate(wts), minlength=m * m)
+        return rho.reshape(m, m)
 
     def overflow(self, cx: np.ndarray, cy: np.ndarray) -> float:
         rho = self._map(cx, cy)
@@ -364,12 +390,16 @@ def _swap_refine(
             touch[cell].append(k)
     allx = np.concatenate([xs + widths / 2, fx])
     ally = np.concatenate([ys, fy])
+    # Python-float mirrors: per-net max/min on a handful of pins is far
+    # cheaper in plain Python than through numpy, and max/min are exact.
+    allx_l = allx.tolist()
+    ally_l = ally.tolist()
 
     def hp(k: int) -> float:
         mm = nets[k]
-        px = allx[mm]
-        py = ally[mm]
-        return float(px.max() - px.min() + py.max() - py.min())
+        px = [allx_l[i] for i in mm]
+        py = [ally_l[i] for i in mm]
+        return float(max(px) - min(px) + max(py) - min(py))
 
     rows: Dict[int, List[int]] = {}
     for i in range(n):
@@ -389,7 +419,7 @@ def _swap_refine(
                 new_b = xa
                 new_a = xb + widths[b] - widths[a]
                 xs[a], xs[b] = new_a, new_b
-                allx[a], allx[b] = new_a + widths[a] / 2, new_b + widths[b] / 2
+                allx_l[a], allx_l[b] = float(new_a + widths[a] / 2), float(new_b + widths[b] / 2)
                 after = sum(hp(t) for t in aff)
                 if after + 1e-6 < before:
                     members[k], members[k + 1] = b, a
@@ -397,7 +427,7 @@ def _swap_refine(
                     any_move = True
                 else:
                     xs[a], xs[b] = xa, xb
-                    allx[a], allx[b] = xa + widths[a] / 2, xb + widths[b] / 2
+                    allx_l[a], allx_l[b] = float(xa + widths[a] / 2), float(xb + widths[b] / 2)
         if not any_move:
             break
     return xs, moved

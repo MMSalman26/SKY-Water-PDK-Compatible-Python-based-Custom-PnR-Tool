@@ -122,7 +122,7 @@ class GlobalRouter(RoutingAlgorithm):
         def route_pair(src: GridPos, dst: GridPos, w: float, use_pattern: bool) -> Tuple[List[GridPos], bool]:
             path: Optional[List[GridPos]] = None
             if use_pattern:
-                path = self._pattern_route(
+                path = self._pattern_route_fast(
                     src, dst, gw, gh, gh_edges, total_h, total_v, cap_h, cap_v, w
                 )
                 if path is not None and _path_overflow(path, total_h, total_v, cap_h, cap_v, gh, gh_edges) == 0:
@@ -139,7 +139,7 @@ class GlobalRouter(RoutingAlgorithm):
             # Search budget ran out: keep the least-overflow pattern shape (still
             # congestion-aware) rather than a blind Manhattan line.
             if pattern_path is None:
-                pattern_path = self._pattern_route(
+                pattern_path = self._pattern_route_fast(
                     src, dst, gw, gh, gh_edges, total_h, total_v, cap_h, cap_v, w
                 )
             return (pattern_path or self._manhattan(src, dst)), True
@@ -288,6 +288,99 @@ class GlobalRouter(RoutingAlgorithm):
                 best = path
                 best_cost = cost
         return best
+
+    @staticmethod
+    def _pattern_route_fast(
+        src: GridPos,
+        dst: GridPos,
+        gw: int,
+        gh: int,
+        gh_edges: int,
+        total_h: Sequence[int],
+        total_v: Sequence[int],
+        cap_h: Sequence[int],
+        cap_v: Sequence[int],
+        weight: float = 4.0,
+    ) -> Optional[List[GridPos]]:
+        """Same choice as :meth:`_pattern_route`, without building every
+        candidate path: each L/Z shape is scored by walking its straight legs
+        (same edges, same order, so the same float sums), and only the winner
+        is materialised."""
+        if src == dst:
+            return [src]
+        sx, sy = src
+        dx, dy = dst
+        mx = (sx + dx) // 2
+        my = (sy + dy) // 2
+        # (kind, b, c): kind 0/1 = L h-first / v-first; kind 2 = via-point path
+        cands: List[Tuple[int, GridPos, GridPos]] = [(0, dst, dst), (1, dst, dst)]
+        cands.append((2, (mx, sy), (mx, dy)))
+        cands.append((2, (sx, my), (dx, my)))
+        for off in (1, 2, -1, -2):
+            cands.append((2, (mx + off, sy), (mx + off, dy)))
+            cands.append((2, (sx, my + off), (dx, my + off)))
+        if sx < 0 or sy < 0 or sx >= gw or sy >= gh:
+            return None
+        n_th, n_tv = len(total_h), len(total_v)
+        best = None
+        best_cost = 1e30
+        for kind, b, c in cands:
+            if kind == 0:
+                legs = ((sx, sy, dx, sy), (dx, sy, dx, dy))
+            elif kind == 1:
+                legs = ((sx, sy, sx, dy), (sx, dy, dx, dy))
+            else:
+                bx, by = b
+                cx, cy = c
+                legs = (
+                    (sx, sy, bx, sy), (bx, sy, bx, by),  # _l_path(src, b, h-first)
+                    (bx, by, bx, cy), (bx, cy, cx, cy),  # _l_path(b, c, v-first)
+                    (cx, cy, dx, cy), (dx, cy, dx, dy),  # _l_path(c, dst, h-first)
+                )
+            ok = True
+            for x0, y0, x1, y1 in legs:
+                if x1 < 0 or y1 < 0 or x1 >= gw or y1 >= gh:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            over = 0
+            usage = 0.0
+            n_pts = 1
+            for x0, y0, x1, y1 in legs:
+                if x0 != x1:
+                    step = 1 if x1 > x0 else -1
+                    for x in range(x0, x1, step):
+                        n_pts += 1
+                        eid = (x if step > 0 else x - 1) * gh + y0
+                        t = total_h[eid]
+                        if t + 1 > cap_h[eid]:
+                            over += 1
+                        if 0 <= eid < n_th:
+                            usage += float(t)
+                elif y0 != y1:
+                    step = 1 if y1 > y0 else -1
+                    base = x0 * gh_edges
+                    for y in range(y0, y1, step):
+                        n_pts += 1
+                        eid = base + (y if step > 0 else y - 1)
+                        t = total_v[eid]
+                        if t + 1 > cap_v[eid]:
+                            over += 1
+                        if 0 <= eid < n_tv:
+                            usage += float(t)
+            cost = weight * over * 10.0 + usage * 0.01 + n_pts
+            if cost < best_cost:
+                best = (kind, b, c)
+                best_cost = cost
+        if best is None:
+            return None
+        kind, b, c = best
+        if kind == 0:
+            return _l_path(src, dst, bend_h_first=True)
+        if kind == 1:
+            return _l_path(src, dst, bend_h_first=False)
+        return _via_point_path(src, b, c, dst)
 
     @staticmethod
     def _net_terminals(

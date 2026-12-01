@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
+
 import json
 import re
 from pathlib import Path
@@ -167,8 +169,92 @@ def parse_lib_json_dir(root: Path, corner_substr: str = "ff_100C_1v95") -> Dict[
     return cells
 
 
+# id(table) -> (table, index_1, index_2, values) as plain Python floats.
+# STA calls this ~10^5-10^6 times on a few thousand distinct tables; converting
+# the lists to numpy arrays on every call dominated its runtime. The table is
+# kept in the entry so a recycled id() is detected.
+_NLDM_CACHE: Dict[int, tuple] = {}
+
+
+def _nldm_arrays(table: dict) -> tuple:
+    ent = _NLDM_CACHE.get(id(table))
+    if ent is not None and ent[0] is table:
+        return ent
+    i1 = [float(v) for v in np.asarray(table["index_1"], dtype=float).ravel()]
+    i2 = [float(v) for v in np.asarray(table["index_2"], dtype=float).ravel()]
+    arr = np.asarray(table["values"], dtype=float)
+    vals = arr.tolist() if arr.size else []
+    ent = (table, i1, i2, vals, arr.size, arr.shape)
+    if len(_NLDM_CACHE) > 200_000:
+        _NLDM_CACHE.clear()
+    _NLDM_CACHE[id(table)] = ent
+    return ent
+
+
 def interpolate_nldm(table: dict, slew: float, load: float) -> float:
-    """2D bilinear interpolation on NLDM table; clamp to edges."""
+    """2D bilinear interpolation on NLDM table; clamp to edges.
+
+    Pure-Python scalar arithmetic in the same order as the original numpy
+    version, so results are bit-identical.
+    """
+    if not table or not table.get("values"):
+        return 0.0
+    _t, i1, i2, vals, size, shape = _nldm_arrays(table)
+    if size == 0:
+        return 0.0
+    n1, n2 = len(i1), len(i2)
+    slew = float(slew)
+    load = float(load)
+    if slew != slew or load != load:  # NaN: keep numpy's exact semantics
+        return _interpolate_nldm_np(table, slew, load)
+    lo, hi = i1[0], i1[-1]
+    slew = hi if slew > hi else (lo if slew < lo else slew)
+    if lo > hi:
+        slew = hi
+    lo, hi = i2[0], i2[-1]
+    load = hi if load > hi else (lo if load < lo else load)
+    if lo > hi:
+        load = hi
+    r = bisect_left(i1, slew) - 1
+    c = bisect_left(i2, load) - 1
+    if n1 > 1:
+        r = 0 if r < 0 else (n1 - 2 if r > n1 - 2 else r)
+    else:
+        r = 0
+    if n2 > 1:
+        c = 0 if c < 0 else (n2 - 2 if c > n2 - 2 else c)
+    else:
+        c = 0
+    if n1 == 1 and n2 == 1:
+        return float(vals[0][0])
+    if n1 == 1:
+        c1 = min(c + 1, n2 - 1)
+        y0, y1 = i2[c], i2[c1]
+        v0, v1 = vals[0][c], vals[0][min(c + 1, shape[1] - 1)]
+        t = 0.0 if y1 == y0 else (load - y0) / (y1 - y0)
+        return float(v0 + t * (v1 - v0))
+    if n2 == 1:
+        x0, x1 = i1[r], i1[min(r + 1, n1 - 1)]
+        v0, v1 = vals[r][0], vals[min(r + 1, shape[0] - 1)][0]
+        t = 0.0 if x1 == x0 else (slew - x0) / (x1 - x0)
+        return float(v0 + t * (v1 - v0))
+    x0, x1 = i1[r], i1[r + 1]
+    y0, y1 = i2[c], i2[c + 1]
+    row0, row1 = vals[r], vals[r + 1]
+    q11, q12 = row0[c], row0[c + 1]
+    q21, q22 = row1[c], row1[c + 1]
+    tx = 0.0 if x1 == x0 else (slew - x0) / (x1 - x0)
+    ty = 0.0 if y1 == y0 else (load - y0) / (y1 - y0)
+    return float(
+        q11 * (1 - tx) * (1 - ty)
+        + q21 * tx * (1 - ty)
+        + q12 * (1 - tx) * ty
+        + q22 * tx * ty
+    )
+
+
+def _interpolate_nldm_np(table: dict, slew: float, load: float) -> float:
+    """Original numpy implementation (reference / NaN inputs)."""
     if not table or not table.get("values"):
         return 0.0
     i1 = np.asarray(table["index_1"], dtype=float)

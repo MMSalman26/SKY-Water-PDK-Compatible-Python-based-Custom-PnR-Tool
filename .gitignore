@@ -43,3 +43,7 @@ Thumbs.db
 .vscode/
 .cursor/
 *.swp
+
+# Native C++ kernels (built by pip install -e .)
+*.so
+*.pyd

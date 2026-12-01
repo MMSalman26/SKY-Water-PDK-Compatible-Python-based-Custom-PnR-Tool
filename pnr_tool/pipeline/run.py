@@ -316,11 +316,13 @@ def run_pipeline(
 
     print("Running DRC / STA / IR Drop ...")
     t0 = time.perf_counter()
-    drc = run_drc(design, config)
+    drc_geom: Dict[str, Any] = {}
+    drc = run_drc(design, config, geometry_out=drc_geom)
     timing_s["drc"] = time.perf_counter() - t0
     mem.sample()
     if bool((config.get("drc") or {}).get("write_cif", True)):
-        write_cif(design, out_dir / f"{design.name}.cif", config)
+        write_cif(design, out_dir / f"{design.name}.cif", config, geometry=drc_geom)
+    del drc_geom
 
     t0 = time.perf_counter()
     sta = run_sta(design, config, clock_period_ns=clock_period_ns)

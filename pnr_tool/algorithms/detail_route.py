@@ -19,9 +19,12 @@ off-grid stubs.
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 from pnr_tool.algorithms.pins import instance_pin_xy, pin_access_rect
 from pnr_tool.design.object import DesignObject
@@ -54,7 +57,7 @@ def add_pin_stubs(
         return _legacy_stubs(design, routing, rcfg, join_radius_um)
 
     tech = design.tech or {}
-    occ = _Occupancy(tech)
+    occ = _make_occupancy(tech)
     for net, segs in routing.items():
         for s in segs:
             occ.add_seg(net, s)
@@ -87,9 +90,10 @@ def add_pin_stubs(
                 continue
             tagged.append(trunk)
         wires = [s for s in tagged if _dir(s) is not None]
-        groups: Dict[Any, List[dict]] = defaultdict(list)
-        for s in wires:
-            groups[s.get("conn", -1)].append(s)
+        groups: Dict[Any, List[int]] = defaultdict(list)
+        for wi, s in enumerate(wires):
+            groups[s.get("conn", -1)].append(wi)
+        wx = _WireCoords(wires)
         new_segs: List[dict] = []
         taps: List[Tuple[float, float]] = []
         for inst, pin in pins:
@@ -99,14 +103,16 @@ def add_pin_stubs(
             stats["pins"] += 1
             cx, cy = access[0][2], access[0][3]
             # targets: nearest wire overall, plus the nearest of every piece in reach
-            ranked = sorted(wires, key=lambda s: _dist_to_seg(cx, cy, s))
-            targets = ranked[:_MAX_TARGETS]
+            dist = wx.dists(cx, cy)
+            # == sorted(wires, key=dist)[:_MAX_TARGETS] (stable on ties)
+            order = heapq.nsmallest(_MAX_TARGETS, range(len(wires)), key=dist.__getitem__)
+            targets = [wires[i] for i in order]
             if join_radius_um > 0 and len(groups) > 1:
                 joins = []
-                for gsegs in groups.values():
-                    g = min(gsegs, key=lambda s: _dist_to_seg(cx, cy, s))
-                    if _dist_to_seg(cx, cy, g) <= join_radius_um:
-                        joins.append(g)
+                for gidx in groups.values():
+                    g = min(gidx, key=dist.__getitem__)
+                    if dist[g] <= join_radius_um:
+                        joins.append(wires[g])
             else:
                 joins = []
             if not targets:
@@ -115,7 +121,7 @@ def add_pin_stubs(
             # join pieces first (each must be reached), then make sure we hit one
             todo: List[List[dict]] = [[j] for j in joins] if joins else [targets]
             for cand_targets in todo:
-                best = _best_stub(net, access, cand_targets, occ, tech)
+                best = occ.best_stub(net, access, cand_targets)
                 if best is None:
                     continue
                 cost, legs, conflicts, tap, pads = best
@@ -246,7 +252,14 @@ def _best_stub(
     occ: "_Occupancy",
     tech: dict,
 ) -> Optional[tuple]:
-    """(cost, segments, conflicts, tap point, via pads) of the cheapest stub."""
+    """(cost, segments, conflicts, tap point, via pads) of the cheapest stub.
+
+    Candidates are scored ``length + 1000 * conflicts + jog``. Conflicts only
+    add cost, so a candidate whose conflict-free cost already reaches the best
+    cost so far cannot win and is skipped before any occupancy query; conflict
+    counting also stops as soon as the running cost reaches the best. Both
+    prunes are exact: the chosen stub is the same as an exhaustive search.
+    """
     best: Optional[tuple] = None
     vlayer = "met2"
     for acc in access:
@@ -254,14 +267,35 @@ def _best_stub(
         base = _pin_legs(acc)
         base_len = sum(abs(l["x1"] - l["x2"]) + abs(l["y1"] - l["y2"]) for l in base if l["role"] == "stub")
         base_conf = sum(occ.conflicts(net, l) for l in base if l["role"] == "stub")
+        jog = 0.2 * (abs(ix - cx) + abs(ay - cy))
         for tgt in targets:
             for legs in _stub_candidates(ax, ay, tgt, vlayer, tech):
                 length = base_len + sum(abs(l["x1"] - l["x2"]) + abs(l["y1"] - l["y2"]) for l in legs)
+                if best is not None:
+                    bound = best[0]
+                    if length + _CONFLICT_COST * base_conf + jog >= bound:
+                        continue
+                else:
+                    bound = None
                 tap = (float(legs[-1]["x2"]), float(legs[-1]["y2"])) if legs else (ax, ay)
                 pads = _candidate_pads(base + legs, tap, tgt, tech)
-                conflicts = base_conf + sum(occ.conflicts(net, l) for l in legs)
-                conflicts += sum(occ.conflicts_rect(net, layer, bb) for layer, bb in pads)
-                cost = length + _CONFLICT_COST * conflicts + 0.2 * (abs(ix - cx) + abs(ay - cy))
+                conflicts = base_conf
+                pruned = False
+                for l in legs:
+                    conflicts += occ.conflicts(net, l)
+                    if bound is not None and length + _CONFLICT_COST * conflicts + jog >= bound:
+                        pruned = True
+                        break
+                if pruned:
+                    continue
+                for layer, bb in pads:
+                    conflicts += occ.conflicts_rect(net, layer, bb)
+                    if bound is not None and length + _CONFLICT_COST * conflicts + jog >= bound:
+                        pruned = True
+                        break
+                if pruned:
+                    continue
+                cost = length + _CONFLICT_COST * conflicts + jog
                 if best is None or cost < best[0]:
                     best = (cost, base + legs, conflicts, tap, pads)
                 if best[2] == 0 and cost < 1e-6:
@@ -323,18 +357,38 @@ def _pad_half(tech: dict, a: str, b: str, layer: str) -> float:
     return max(cut * 0.5 + enc, float(li.get("width_um") or 0.0) * 0.5)
 
 
+_STACK_POS = {l: i for i, l in enumerate(_STACK)}
+# (tech object, {(lo, hi): [(layer, half), ...]}) -- pad sizes only depend on the
+# tech and the span of the stack, so they are computed once per run.
+_PAD_CACHE: List[Any] = [None, {}]
+
+
+def _stack_halves(tech: dict, lo: int, hi: int) -> List[Tuple[str, float]]:
+    if _PAD_CACHE[0] is not tech:
+        _PAD_CACHE[0] = tech
+        _PAD_CACHE[1] = {}
+    table = _PAD_CACHE[1]
+    key = (lo, hi)
+    got = table.get(key)
+    if got is None:
+        got = []
+        for i in range(lo, hi):
+            a, b = _STACK[i], _STACK[i + 1]
+            for layer in (a, b):
+                got.append((layer, _pad_half(tech, a, b, layer)))
+        table[key] = got
+    return got
+
+
 def _stack_pads(tech: dict, x: float, y: float, layers: Iterable[str]) -> List[Tuple[str, BBox]]:
     """Landing pads of the via stack joining ``layers`` at (x, y), as DRC draws them."""
-    idx = sorted({_STACK.index(l) for l in layers if l in _STACK})
+    idx = [_STACK_POS[l] for l in layers if l in _STACK_POS]
     if len(idx) < 2:
         return []
-    out: List[Tuple[str, BBox]] = []
-    for i in range(idx[0], idx[-1]):
-        a, b = _STACK[i], _STACK[i + 1]
-        for layer in (a, b):
-            h = _pad_half(tech, a, b, layer)
-            out.append((layer, (x - h, y - h, x + h, y + h)))
-    return out
+    lo, hi = min(idx), max(idx)
+    if lo == hi:
+        return []
+    return [(layer, (x - h, y - h, x + h, y + h)) for layer, h in _stack_halves(tech, lo, hi)]
 
 
 def _candidate_pads(
@@ -365,6 +419,38 @@ def _dir(s: dict) -> Optional[bool]:
     if dx < 1e-9 and dy > 1e-9:
         return False
     return None
+
+
+class _WireCoords:
+    """Float coordinates of a net's wires, for repeated pin-to-wire distances.
+
+    ``dists`` returns exactly ``[_dist_to_seg(x, y, w) for w in wires]``.
+    """
+
+    _VEC = 48
+
+    def __init__(self, wires: Sequence[dict]) -> None:
+        self.c = [(float(s["x1"]), float(s["y1"]), float(s["x2"]), float(s["y2"])) for s in wires]
+        self.arr = None
+        if len(self.c) > self._VEC:
+            a = np.array(self.c, dtype=float)
+            self.arr = (
+                np.minimum(a[:, 0], a[:, 2]), np.maximum(a[:, 0], a[:, 2]),
+                np.minimum(a[:, 1], a[:, 3]), np.maximum(a[:, 1], a[:, 3]),
+            )
+
+    def dists(self, x: float, y: float) -> List[float]:
+        if self.arr is not None:
+            xlo, xhi, ylo, yhi = self.arr
+            qx = np.minimum(np.maximum(x, xlo), xhi)
+            qy = np.minimum(np.maximum(y, ylo), yhi)
+            return (np.abs(x - qx) + np.abs(y - qy)).tolist()
+        out = []
+        for x1, y1, x2, y2 in self.c:
+            qx = min(max(x, min(x1, x2)), max(x1, x2))
+            qy = min(max(y, min(y1, y2)), max(y1, y2))
+            out.append(abs(x - qx) + abs(y - qy))
+        return out
 
 
 def _dist_to_seg(x: float, y: float, s: dict) -> float:
@@ -429,15 +515,23 @@ class _Occupancy:
     def __init__(self, tech: dict) -> None:
         self.tech = tech
         self.rects: Dict[Tuple[str, int, int], List[Tuple[BBox, str]]] = defaultdict(list)
+        self._wcache: Dict[str, float] = {}
+        self._scache: Dict[str, float] = {}
 
     def _width(self, layer: str, seg: dict) -> float:
         w = seg.get("width_um") or seg.get("width")
         if w:
             return float(w)
-        return float(_layer_info(self.tech, layer).get("width_um") or 0.14)
+        v = self._wcache.get(layer)
+        if v is None:
+            v = self._wcache[layer] = float(_layer_info(self.tech, layer).get("width_um") or 0.14)
+        return v
 
     def _space(self, layer: str) -> float:
-        return float(_layer_info(self.tech, layer).get("min_spacing_um") or 0.14)
+        v = self._scache.get(layer)
+        if v is None:
+            v = self._scache[layer] = float(_layer_info(self.tech, layer).get("min_spacing_um") or 0.14)
+        return v
 
     def _bbox(self, seg: dict) -> Tuple[str, BBox]:
         layer = str(seg.get("layer", "met2"))
@@ -460,25 +554,89 @@ class _Occupancy:
             for j in range(int(math.floor(bb[1] / _BUCKET)), int(math.floor(bb[3] / _BUCKET)) + 1):
                 yield (layer, i, j)
 
+    def best_stub(self, net: str, access: Sequence[Access], targets: Sequence[dict]) -> Optional[tuple]:
+        return _best_stub(net, access, targets, self, self.tech)
+
     def conflicts(self, net: str, seg: dict) -> int:
         layer, bb = self._bbox(seg)
         return self.conflicts_rect(net, layer, bb)
 
     def conflicts_rect(self, net: str, layer: str, bb: BBox) -> int:
         sp = self._space(layer) - 1e-6
-        g = (bb[0] - sp, bb[1] - sp, bb[2] + sp, bb[3] + sp)
+        g0, g1, g2, g3 = bb[0] - sp, bb[1] - sp, bb[2] + sp, bb[3] + sp
+        rects = self.rects
+        i0, i1 = int(math.floor(g0 / _BUCKET)), int(math.floor(g2 / _BUCKET))
+        j0, j1 = int(math.floor(g1 / _BUCKET)), int(math.floor(g3 / _BUCKET))
         seen = set()
         n = 0
-        for key in self._keys(layer, g):
-            for other, onet in self.rects.get(key, ()):
-                if onet == net:
+        for i in range(i0, i1 + 1):
+            for j in range(j0, j1 + 1):
+                bucket = rects.get((layer, i, j))
+                if not bucket:
                     continue
-                if other[0] < g[2] and g[0] < other[2] and other[1] < g[3] and g[1] < other[3]:
-                    k = (other, onet)
-                    if k not in seen:
-                        seen.add(k)
-                        n += 1
+                for other, onet in bucket:
+                    if onet == net:
+                        continue
+                    if other[0] < g2 and g0 < other[2] and other[1] < g3 and g1 < other[3]:
+                        k = (other, onet)
+                        if k not in seen:
+                            seen.add(k)
+                            n += 1
         return n
+
+
+def _make_occupancy(tech: dict):
+    """C++ occupancy + stub search when the native module is built, else Python."""
+    from pnr_tool.native import native
+
+    mod = native()
+    if mod is not None and hasattr(mod, "StubRouter"):
+        return _NativeOccupancy(mod, tech)
+    return _Occupancy(tech)
+
+
+class _NativeOccupancy(_Occupancy):
+    """Same interface as :class:`_Occupancy`; storage and scoring in C++
+    (``pnr_tool._pnr_native.StubRouter``), bit-identical results."""
+
+    def __init__(self, mod: Any, tech: dict) -> None:
+        super().__init__(tech)
+        layers = {}
+        for name in set((tech.get("layers") or {})) | set(_STACK):
+            info = _layer_info(tech, name)
+            p = float(info.get("pitch_um") or 0.46)
+            layers[str(name)] = (
+                float(info.get("width_um") or 0.14),
+                float(info.get("min_spacing_um") or 0.14),
+                p,
+                float(info.get("offset_um") or p / 2),
+            )
+        halves = []
+        for i in range(len(_STACK) - 1):
+            a, b = _STACK[i], _STACK[i + 1]
+            halves.append((_pad_half(tech, a, b, a), _pad_half(tech, a, b, b)))
+        self._impl = mod.StubRouter(layers, halves, _BUCKET, _CONFLICT_COST)
+
+    def add_rect(self, net: str, layer: str, bb: BBox) -> None:
+        self._impl.add_rect(net, layer, float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+
+    def conflicts_rect(self, net: str, layer: str, bb: BBox) -> int:
+        return self._impl.conflicts_rect(net, layer, float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+
+    def best_stub(self, net: str, access: Sequence[Access], targets: Sequence[dict]) -> Optional[tuple]:
+        tg = [
+            (str(t["layer"]), float(t["x1"]), float(t["y1"]), float(t["x2"]), float(t["y2"]))
+            for t in targets
+        ]
+        res = self._impl.best_stub(net, list(access), tg)
+        if res is None:
+            return None
+        cost, legs, conflicts, tap, pads = res
+        segs = [
+            {"layer": l, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "role": role}
+            for l, x1, y1, x2, y2, role in legs
+        ]
+        return cost, segs, conflicts, tap, pads
 
 
 # --------------------------------------------------------------------- legacy

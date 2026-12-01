@@ -107,6 +107,15 @@ pip install -e .
 
 `rtree` needs a libspatialindex wheel. If install fails, the tool falls back to SciPy / grid hashing; DRC will be slower.
 
+**Native C++ kernels (optional, built automatically).** `pip install -e .` also compiles `pnr_tool._pnr_native` (pybind11) when a C++ compiler is present: GCC/Clang on Linux/macOS, or the "Desktop development with C++" workload of Visual Studio Build Tools on Windows. It speeds up the DRC pair search and the pin-access stub search. If the build fails, install still succeeds and the tool runs the pure-Python path, which gives the same results. Check which path is active, and force the fallback for comparison:
+
+```bash
+python -c "from pnr_tool import native; print(native.status())"
+PNR_NO_NATIVE=1 python -m pnr_tool run ...        # PowerShell: $env:PNR_NO_NATIVE=1
+```
+
+After editing `pnr_tool/native/_pnr_native.cpp`, re-run `pip install -e .` to rebuild it.
+
 ### 3. Smoke test
 
 ```bash
@@ -212,7 +221,7 @@ Combinational 2-bit matrix multiply. Mapped to AND/OR/XOR (and the other basic g
 python -m pnr_tool synth --rtl designs/matmul44/matmul44.v --top matmul44 --config designs/matmul44/config.yaml --out designs/matmul44/matmul44.gl.v
 ```
 
-### PicoRV32a (tens of minutes)
+### PicoRV32a (a few minutes)
 
 If the netlist is missing:
 
@@ -228,7 +237,7 @@ python -m pnr_tool run --netlist designs/picorv32a/picorv32a.synthesis.v --top p
 python -m pnr_tool html-report
 ```
 
-Pico uses a capped router `step_budget` in `designs/picorv32a/config.yaml`. DRC on this size can take ~20 minutes.
+Pico uses a capped router `step_budget` in `designs/picorv32a/config.yaml`. The full flow takes about 1.5–2 minutes with the native kernels (a few minutes on the pure-Python path).
 
 ### View results
 
@@ -470,6 +479,15 @@ python scripts/qor_baseline.py --update   # after an intentional QoR change
 
 `tests/test_qor_baseline.py` fails when shorts, opens, wirelength, vias, overflow or WNS get worse than the committed baseline (with small tolerances), so every placement / routing / CTS change is measured. CI (`.github/workflows/ci.yml`) fetches the PDK, caches it and runs the whole suite on Python 3.10 and 3.12. `designs/alu/ALU.v` is git-ignored, so in CI only `medium_design` is gated.
 
+`tests/test_native_equivalence.py` checks that the C++ kernels and the optimised Python paths return exactly what the reference implementations return.
+
+To measure runtime per stage and confirm an optimisation did not change results:
+
+```bash
+python scripts/bench_runtime.py --design alu --out bench/alu_after.json      # mux41 | matmul44 | medium | alu | picorv32a
+python scripts/bench_compare.py bench/alu_before.json bench/alu_after.json   # speedups + EQUIVALENT / list of differences
+```
+
 Needs the venv packages. PDK fetch is not required for golden tests. Pico elaboration test skips if the netlist is absent.
 
 ---
@@ -496,6 +514,8 @@ RTL .v  →  Yosys synth (optional)  →  DFT scan (optional)  →  GL .v  →  
 | `pnr_tool/dft/` | Optional scan replace + chain stitch |
 | `pnr_tool/config/defaults.yaml` | Defaults |
 | `pnr_tool/report/` | QoR, HTML, CIF, SPEF, layout |
+| `pnr_tool/native/` | Optional C++ kernels (pybind11) + pure-Python fallback switch |
+| `scripts/bench_runtime.py`, `scripts/bench_compare.py` | Per-stage runtime benchmark and bit-equivalence check between two runs |
 
 ---
 

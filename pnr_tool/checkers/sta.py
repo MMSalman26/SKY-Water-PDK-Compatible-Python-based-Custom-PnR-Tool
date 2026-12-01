@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Tuple
 
 import networkx as nx
+import numpy as np
 
 from pnr_tool.checkers.sdc import (
     is_false_path,
@@ -58,6 +59,30 @@ def _pin_xy(design: DesignObject, inst: str, pin: str) -> Optional[Point]:
     )
 
 
+# (tech, {(layer, width): (r_per_um, c_per_um)}). Reset by run_sta and the
+# electricals builders so a tech edited between runs is never served stale.
+_RC_MEMO: List[Any] = [None, {}]
+
+
+def _reset_rc_memo() -> None:
+    _RC_MEMO[0] = None
+    _RC_MEMO[1] = {}
+
+
+def _rc_per_um(tech: dict, layer: str, width_um: Any) -> Tuple[float, float]:
+    if _RC_MEMO[0] is not tech:
+        _RC_MEMO[0] = tech
+        _RC_MEMO[1] = {}
+    key = (layer, width_um)
+    try:
+        got = _RC_MEMO[1].get(key)
+    except TypeError:  # unhashable width
+        return layer_rc_per_um(tech, layer, width_um)
+    if got is None:
+        got = _RC_MEMO[1][key] = layer_rc_per_um(tech, layer, width_um)
+    return got
+
+
 def _seg_rc(seg: dict, tech: dict, default_layer: str = "met2") -> Tuple[float, float, str]:
     """Width-aware R/C for a routed segment. Returns (R_ohm, C_F, layer)."""
     layers = tech.get("layers", {})
@@ -66,7 +91,7 @@ def _seg_rc(seg: dict, tech: dict, default_layer: str = "met2") -> Tuple[float, 
     )
     layer = str(seg.get("layer", default_layer))
     rc_layer = layer if layer in layers else default_layer
-    r_per, c_per = layer_rc_per_um(tech, rc_layer, seg.get("width_um"))
+    r_per, c_per = _rc_per_um(tech, rc_layer, seg.get("width_um"))
     return r_per * length, c_per * length, layer
 
 
@@ -164,6 +189,7 @@ def _lumped_net_electricals(
     design: DesignObject,
 ) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
     """Legacy whole-net π-Elmore (fallback / lumped_elmore mode)."""
+    _reset_rc_memo()
     layers = design.tech.get("layers", {})
     default_layer = "met2"
     loads: Dict[str, float] = {}
@@ -224,6 +250,7 @@ def _tree_net_electricals(
     Dict[str, Dict[PinKey, float]],
 ]:
     """Per-net load + per-sink tree Elmore / slew from routed segment graph."""
+    _reset_rc_memo()
     layers = design.tech.get("layers", {})
     default_layer = "met2"
     loads: Dict[str, float] = {}
@@ -304,16 +331,25 @@ def _tree_net_electricals(
         # Pin capacitances attached to nearest tree nodes
         pin_c_at: Dict[Point, float] = defaultdict(float)
         pin_at_node: Dict[PinKey, Point] = {}
+        node_list = list(parent.keys())
+        node_xy = None
+        if len(node_list) * len(pins) > 4096:
+            # vectorised argmin: same distance expression, first minimum wins
+            node_xy = np.array(node_list, dtype=float)
         for inst, pin in pins:
             if (inst, pin) == (driver[0], driver[1]):
                 continue
             xy = _pin_xy(design, inst, pin)
             if xy is None or not parent:
                 continue
-            node = min(
-                parent.keys(),
-                key=lambda p: abs(p[0] - xy[0]) + abs(p[1] - xy[1]),
-            )
+            if node_xy is not None:
+                dist = np.abs(node_xy[:, 0] - xy[0]) + np.abs(node_xy[:, 1] - xy[1])
+                node = node_list[int(np.argmin(dist))]
+            else:
+                node = min(
+                    parent.keys(),
+                    key=lambda p: abs(p[0] - xy[0]) + abs(p[1] - xy[1]),
+                )
             pin_at_node[(inst, pin)] = node
             pin_c_at[node] += _pin_cap(design, inst, pin) * 1e-12
 
@@ -798,6 +834,7 @@ def run_sta(
     _depth: int = 0,
 ) -> Dict[str, Any]:
     """Run STA. ``_exclude_launch``/``_depth`` are internal (false-path re-timing)."""
+    _reset_rc_memo()
     exclude_launch = _exclude_launch or frozenset()
     sta_cfg = config.get("sta", {})
     setup_fb = float(sta_cfg.get("setup_ns", 0.05))

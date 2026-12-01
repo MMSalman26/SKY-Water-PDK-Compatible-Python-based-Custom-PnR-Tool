@@ -36,6 +36,7 @@ def run_ir_drop(
     config: Dict[str, Any],
     clock_period_ns: float = 10.0,
 ) -> Dict[str, Any]:
+    _C_MEMO[0], _C_MEMO[1] = None, {}
     if design.power_grid and design.power_grid.get("segments"):
         result = _ir_from_power_grid(design, config, clock_period_ns)
         if result is not None:
@@ -236,8 +237,26 @@ def _routed_wire_cap_pf(design: DesignObject, net: str) -> float:
         layer = str(seg.get("layer", "met2"))
         if layer not in (design.tech.get("layers") or {}):
             layer = "met2"
-        total_f += layer_rc_per_um(design.tech, layer, seg.get("width_um"))[1] * length
+        total_f += _c_per_um(design.tech, layer, seg.get("width_um")) * length
     return total_f * 1e12
+
+
+# (tech, {(layer, width): C F/um}); reset by run_ir_drop so edits to the tech
+# between runs are always picked up.
+_C_MEMO: List[Any] = [None, {}]
+
+
+def _c_per_um(tech: dict, layer: str, width_um: Any) -> float:
+    if _C_MEMO[0] is not tech:
+        _C_MEMO[0], _C_MEMO[1] = tech, {}
+    key = (layer, width_um)
+    try:
+        got = _C_MEMO[1].get(key)
+    except TypeError:
+        return layer_rc_per_um(tech, layer, width_um)[1]
+    if got is None:
+        got = _C_MEMO[1][key] = layer_rc_per_um(tech, layer, width_um)[1]
+    return got
 
 
 def _seg_resistance(
