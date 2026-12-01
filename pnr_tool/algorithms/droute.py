@@ -1252,7 +1252,7 @@ class _Job:
             for c in cands:
                 for n, _cost in c:
                     if flags_s[n] & (F_WIRE_HARD | F_VIA_HARD):
-                        flags_s[n] = (flags_s[n] & ~(F_WIRE_HARD | F_VIA_HARD)) | F_WIRE_RESV | F_VIA_RESV
+                        flags_s[n] = (flags_s[n] & (0xFF ^ (F_WIRE_HARD | F_VIA_HARD))) | F_WIRE_RESV | F_VIA_RESV
                         blk.resv[n] = nid
         for layer, bb, nid in extra_resv:
             blk.block(layer, bb, nid, 0.0)
