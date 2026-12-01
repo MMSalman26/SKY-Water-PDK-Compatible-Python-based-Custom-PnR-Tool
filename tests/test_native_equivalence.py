@@ -92,6 +92,7 @@ def _routed_design(library_tech, tmp_path):
     res = run_pipeline(
         FIXTURES / "medium_design.v", top="medium_design", out_dir=tmp_path,
         fetch_if_missing=False, layout_images=False,
+        routing_algo="global",  # exercises the global router's access stubs
     )
     return res["design"]
 
