@@ -18,6 +18,8 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <climits>
 #include <chrono>
 #include <cstdio>
 #include <cmath>
@@ -58,8 +60,12 @@ struct HeapItem {
     double g;
     int64_t seq;
     int32_t loc;
+    // lowest f first; on ties the deeper node (larger g) first, so A* runs
+    // straight down the many equal-cost Manhattan paths instead of flooding
+    // their bounding box; then insertion order
     bool operator>(const HeapItem& o) const {
         if (f != o.f) return f > o.f;
+        if (g != o.g) return g < o.g;
         return seq > o.seq;
     }
 };
@@ -119,6 +125,7 @@ class DRouter {
     }
 
     void set_verbose(bool v) { verbose_ = v; }
+    void set_patience(int p) { patience_ = p; }
 
     void set_wrong_way(std::vector<double> ww) {
         for (size_t l = 0; l < L_.size() && l < ww.size(); ++l) L_[l].ww = ww[l];
@@ -180,20 +187,44 @@ class DRouter {
             if (verbose_) std::fprintf(stderr, "[droute] initial pass: %zu nets, %.1f s\n", order.size(), secs());
             std::vector<int32_t> rank(pins_.size(), 0);
             for (size_t k = 0; k < order.size(); ++k) rank[order[k]] = (int32_t)k;
+            // keep the best solution seen; stop after ``patience_`` rounds without improvement
+            size_t best_cnt = SIZE_MAX;
+            std::vector<NetRoute> best_routes;
+            int stall = 0;
+            size_t last_cnt = 0;
             for (int it = 0; it <= max_iters_; ++it) {
                 std::vector<int64_t> cnodes;
                 std::vector<int32_t> cnets = find_conflicts(order, cnodes);
                 history.push_back((int64_t)cnets.size());
+                last_cnt = cnets.size();
                 if (verbose_)
                     std::fprintf(stderr, "[droute] iter %d: %zu nets in conflict, %zu nodes, %.1f s\n", it,
                                  cnets.size(), cnodes.size(), secs());
-                if (cnets.empty() || it == max_iters_) break;
+                if (cnets.size() < best_cnt) {
+                    best_cnt = cnets.size();
+                    stall = 0;
+                    if (!cnets.empty()) best_routes = routes_;
+                } else {
+                    ++stall;
+                }
+                if (cnets.empty() || it == max_iters_ || stall >= patience_) break;
                 for (int64_t n : cnodes) hist_[n] += hist_inc_;
                 pres_ *= pres_mult_;
                 std::sort(cnets.begin(), cnets.end(),
                           [&](int32_t a, int32_t b) { return rank[a] < rank[b]; });
                 for (int32_t n : cnets) rip(n);
                 for (int32_t n : cnets) route_net(n);
+            }
+            if (last_cnt > best_cnt && !best_routes.empty()) {
+                for (int32_t n : order) rip(n);
+                routes_ = std::move(best_routes);
+                for (const NetRoute& R : routes_)
+                    for (size_t k = 0; k < R.nodes.size(); ++k) {
+                        occ_[R.nodes[k]] += 1;
+                        if (R.via[k]) vocc_[R.nodes[k]] += 1;
+                    }
+                history.push_back((int64_t)best_cnt);
+                if (verbose_) std::fprintf(stderr, "[droute] kept best round: %zu nets in conflict\n", best_cnt);
             }
         }
         return history;
@@ -225,7 +256,9 @@ class DRouter {
     std::vector<int32_t> owner_;
     int64_t stamp_ = 0;
     bool verbose_ = false;
+    int patience_ = 4;
     int full_searches_ = 0;
+    double last_cost_ = 0.0;
     double via_cost_ = 1.0, pen_ = 4.0, pin_pen_ = 8.0, hist_inc_ = 1.0;
     double pres0_ = 0.5, pres_mult_ = 1.6, pres_ = 0.5;
     int max_iters_ = 30;
@@ -546,6 +579,7 @@ class DRouter {
             }
         }
         if (best_loc < 0) return false;
+        last_cost_ = best;
         path.clear();
         for (int64_t u = best_loc; u >= 0; u = prev_[u]) {
             int l, i, j;
@@ -648,7 +682,18 @@ class DRouter {
             }
             bool ok = false;
             int64_t goal = -1;
-            for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+            double best_cost = INF;
+            std::vector<int64_t> try_path;
+            int64_t try_goal = -1;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                if (ok) {
+                    // a path exists; widen the window only to dodge conflicts
+                    if (attempt == 2) break;
+                    bool conflicted = false;
+                    for (int64_t n : path)
+                        if (others(n) > 0) { conflicted = true; break; }
+                    if (!conflicted) break;
+                }
                 double m = attempt == 0 ? margin0_ : (attempt == 1 ? margin1_ : 1e9);
                 int mi = (int)std::min(1e8, std::ceil(m / dx_)), mj = (int)std::min(1e8, std::ceil(m / dy_));
                 make_region(Rg, si0 - mi, si1 + mi, sj0 - mj, sj1 + mj);
@@ -661,7 +706,13 @@ class DRouter {
                     }
                 }
                 if (attempt == 2) ++full_searches_;
-                ok = search(net, Rg, src, T, pin_via_[net][nxt] != 0, path, goal);
+                if (search(net, Rg, src, T, pin_via_[net][nxt] != 0, try_path, try_goal) &&
+                    last_cost_ < best_cost) {
+                    best_cost = last_cost_;
+                    path = try_path;
+                    goal = try_goal;
+                    ok = true;
+                }
             }
             if (!ok) {
                 R.failed = true;
@@ -704,6 +755,7 @@ PYBIND11_MODULE(_pnr_droute, m) {
         .def("set_flags", &DRouter::set_flags)
         .def("set_wrong_way", &DRouter::set_wrong_way)
         .def("set_verbose", &DRouter::set_verbose)
+        .def("set_patience", &DRouter::set_patience)
         .def("set_params", &DRouter::set_params)
         .def("set_nets", &DRouter::set_nets)
         .def("route", &DRouter::route)

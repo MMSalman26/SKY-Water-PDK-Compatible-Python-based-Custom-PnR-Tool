@@ -57,19 +57,20 @@ F_SOFT_RESV = 16
 _SAFETY = 1e-4  # um of slack on every spacing test (float noise in the checker)
 
 DEFAULTS: Dict[str, Any] = {
-    "layers": ["met1", "met2", "met3", "met4"],
-    "cost_factor": {"met1": 2.0},
+    "layers": ["met1", "met2", "met3", "met4", "met5"],
+    "cost_factor": {"met1": 1.3},
     "wrong_way": {"met1": 4.0},
     "via_cost": 1.5,
     "pen_unit": 4.0,
     "pin_pen": 6.0,
-    "hist_inc": 2.0,
-    "pres0": 0.5,
-    "pres_mult": 1.5,
+    "hist_inc": 1.0,
+    "pres0": 2.0,
+    "pres_mult": 1.3,
     "max_iters": 40,
     "margin0_um": 4.0,
     "margin1_um": 20.0,
-    "max_access": 4,
+    "max_access": 6,
+    "patience": 4,
 }
 
 
@@ -345,9 +346,13 @@ class _PyKernel:
         self.owner = [-1] * off
         self.stamp = 0
         self.pres = 0.5
+        self.patience = 4
 
     def num_nodes(self) -> int:
         return self.N
+
+    def set_patience(self, p) -> None:
+        self.patience = int(p)
 
     def set_verbose(self, v) -> None:
         self.verbose = bool(v)
@@ -519,14 +524,27 @@ class _PyKernel:
         rank = [0] * len(self.pins)
         for k, n in enumerate(order):
             rank[n] = k
+        best_cnt = math.inf
+        best_routes = None
+        stall = 0
+        last_cnt = 0
         it = 0
         while it <= self.max_iters:
             cnodes: List[int] = []
             cnets = self.find_conflicts(order, cnodes)
             history.append(len(cnets))
+            last_cnt = len(cnets)
             if getattr(self, "verbose", False):
                 print(f"[droute] iter {it}: {len(cnets)} nets in conflict, {len(cnodes)} nodes", flush=True)
-            if not cnets or it == self.max_iters:
+            if len(cnets) < best_cnt:
+                best_cnt = len(cnets)
+                stall = 0
+                if cnets:
+                    best_routes = [dict(R, nodes=list(R["nodes"]), via=list(R["via"]), ea=list(R["ea"]),
+                                        eb=list(R["eb"]), access=list(R["access"])) for R in self.routes]
+            else:
+                stall += 1
+            if not cnets or it == self.max_iters or stall >= self.patience:
                 break
             for n in cnodes:
                 self.hist[n] += self.hist_inc
@@ -537,6 +555,16 @@ class _PyKernel:
             for n in cnets:
                 self.route_net(n)
             it += 1
+        if last_cnt > best_cnt and best_routes is not None:
+            for n in order:
+                self.rip(n)
+            self.routes = best_routes
+            for R in self.routes:
+                for n, v in zip(R["nodes"], R["via"]):
+                    self.occ[n] += 1
+                    if v:
+                        self.vocc[n] += 1
+            history.append(best_cnt)
         return history
 
     # region
@@ -608,13 +636,13 @@ class _PyKernel:
             if cst < dist[loc]:
                 dist[loc] = cst
                 prev[loc] = -1
-                heapq.heappush(pq, (cst + h(i, j), seq, cst, loc))
+                heapq.heappush(pq, (cst + h(i, j), -cst, seq, cst, loc))
                 seq += 1
         best = math.inf
         best_loc = -1
         nL = len(self.L)
         while pq:
-            f, _s, gi, u = heapq.heappop(pq)
+            f, _ng, _s, gi, u = heapq.heappop(pq)
             if f >= best:
                 break
             g = dist[u]
@@ -647,7 +675,7 @@ class _PyKernel:
                 if nd < dist[v]:
                     dist[v] = nd
                     prev[v] = u
-                    heapq.heappush(pq, (nd + h(ni, nj), seq, nd, v))
+                    heapq.heappush(pq, (nd + h(ni, nj), -nd, seq, nd, v))
                     seq += 1
             if L["ww"] > 0:
                 for d in (-1, 1):
@@ -667,7 +695,7 @@ class _PyKernel:
                     if nd < dist[v]:
                         dist[v] = nd
                         prev[v] = u
-                        heapq.heappush(pq, (nd + h(ni, nj), seq, nd, v))
+                        heapq.heappush(pq, (nd + h(ni, nj), -nd, seq, nd, v))
                         seq += 1
             for d in (-1, 1):
                 nl = l + d
@@ -687,10 +715,11 @@ class _PyKernel:
                 if nd < dist[v]:
                     dist[v] = nd
                     prev[v] = u
-                    heapq.heappush(pq, (nd + h(i, j), seq, nd, v))
+                    heapq.heappush(pq, (nd + h(i, j), -nd, seq, nd, v))
                     seq += 1
         if best_loc < 0:
             return None
+        self.last_cost = best
         path = []
         u = best_loc
         while u >= 0:
@@ -784,7 +813,13 @@ class _PyKernel:
                 si0 = min(si0, i); si1 = max(si1, i)
                 sj0 = min(sj0, j); sj1 = max(sj1, j)
             res = None
+            best_cost = math.inf
             for attempt in range(3):
+                if res is not None:
+                    if attempt == 2:
+                        break
+                    if not any(self.others(n) > 0 for n in res[0]):
+                        break
                 m = self.m0 if attempt == 0 else (self.m1 if attempt == 1 else 1e9)
                 mi = int(min(1e8, math.ceil(m / self.dx)))
                 mj = int(min(1e8, math.ceil(m / self.dy)))
@@ -796,9 +831,10 @@ class _PyKernel:
                         i, j = self.base_ij(n, l)
                         if self.to_local(Rg, l, i, j) >= 0:
                             src.append((n, 0.0))
-                res = self.search(net, Rg, src, T, bool(self.pin_via[net][nxt]))
-                if res is not None:
-                    break
+                got = self.search(net, Rg, src, T, bool(self.pin_via[net][nxt]))
+                if got is not None and self.last_cost < best_cost:
+                    best_cost = self.last_cost
+                    res = got
             if res is None:
                 R["failed"] = True
                 continue
@@ -1232,6 +1268,7 @@ class _Job:
         ww = dict(self.dcfg.get("wrong_way") or {})
         kern.set_wrong_way([float(ww.get(s.name, 0.0)) for s in g.layers])
         kern.set_verbose(bool(self.dcfg.get("verbose", True)))
+        kern.set_patience(int(self.dcfg.get("patience", 4)))
         d = self.dcfg
         kern.set_params(float(d["via_cost"]), float(d["pen_unit"]), float(d["pin_pen"]), float(d["hist_inc"]),
                         float(d["pres0"]), float(d["pres_mult"]), int(d["max_iters"]),

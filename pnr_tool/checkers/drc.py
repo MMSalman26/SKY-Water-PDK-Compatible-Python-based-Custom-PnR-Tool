@@ -189,6 +189,7 @@ def collect_drc_geometry(
 
 
 ROUTING_STACK = ("li1", "met1", "met2", "met3", "met4", "met5")
+_EXPLICIT_STACK_ROLES = frozenset({"detail", "via", "access", "port"})
 
 
 def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
@@ -202,6 +203,11 @@ def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
     order = {name: i for i, name in enumerate(ROUTING_STACK)}
     sz_cache: Dict[Tuple[str, str], Tuple[float, float]] = {}
     for net, segs in design.routing.items():
+        # The detailed router draws every layer a via stack passes through
+        # (zero-length pieces where no wire runs), so its cuts are exactly the
+        # adjacent layer pairs present at a point. Older global-only routes
+        # leave stacks implicit, so their gaps are filled.
+        explicit = any(seg.get("role") in _EXPLICIT_STACK_ROLES for seg in segs)
         layers_at: Dict[Point, Set[str]] = defaultdict(set)
         for seg in segs:
             layer = str(seg.get("layer", "met2"))
@@ -212,7 +218,9 @@ def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
                 continue
             known = sorted((l for l in layers if l in order), key=order.__getitem__)
             pairs: List[Tuple[str, str]] = []
-            if len(known) >= 2:
+            if len(known) >= 2 and explicit:
+                pairs = [(a, b) for a, b in zip(known, known[1:]) if order[b] == order[a] + 1]
+            elif len(known) >= 2:
                 lo, hi = order[known[0]], order[known[-1]]
                 pairs = [(ROUTING_STACK[i], ROUTING_STACK[i + 1]) for i in range(lo, hi)]
             unknown = sorted(l for l in layers if l not in order)
