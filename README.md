@@ -40,6 +40,7 @@ Pure-Python, in-memory **place-and-route (PnR)** tool for **SkyWater 130 nm** (`
 | Placement | ePlace-style electrostatic global place (WA wirelength + DCT Poisson density, Nesterov), Abacus legalize, in-row swaps (`ePlace` / `RePlAce` / `OpenDP`); the older force-directed placer stays available as `force_directed` |
 | Tap / decap | SkyWater HD tap and decap cells only (no fillers) |
 | CTS | Clustered buffered tree with bbox-centre buffers and leaf sizing for skew (`TritonCTS`); STA propagates clock latency through the real buffers |
+| Timing optimization | After placement, after CTS and after routing (`rsz` / `optDesign` ideas): restructures critical AND/OR/XOR chains into prefix trees, repairs max slew / cap / fanout (driver upsizing, buffer trees), sizes gates on violating paths, isolates non-critical loads, fixes hold with delay cells; post-route edits are ECO re-routed. Writes `<top>.final.v` |
 | Routing | Steiner-tree nets, pattern L/Z then maze repair, track assignment (`FastRoute`); on-track pin access with via stacks |
 | DRC | Width-aware shorts/spacing, vias, OBS, min-width, grid (Magic/KLayout *ideas*) |
 | STA | Dual-corner NLDM, tree Elmore, CRPR, SDC subset (`OpenSTA` *ideas*) |
@@ -405,6 +406,11 @@ python scripts/compare_ir.py --run-dir runs/alu --clock-period-ns 10
 
 ## Config knobs
 
+### Timing optimization (`opt:`)
+
+`enable`, `stages` (`post_place`, `post_cts`, `post_route`), `restructure`, `max_fanout` (16), `slew_margin` / `cap_margin` (repair at 80 % of the liberty limits), `setup_margin_ns`, `hold_margin_ns`, `setup_iterations`, `hold_iterations`, `estimate_detour` (pre-route wire estimate scale). Sizing uses every drive strength of a cell family, so `fetch-pdk` now also downloads all drive strengths of the cells a netlist uses, plus buffers, inverters and delay cells. Signoff STA reports `max_slew_violations`, `max_cap_violations` and `max_fanout_violations` next to WNS/TNS.
+
+
 Override via `--config my.yaml`. Useful keys (see `pnr_tool/config/defaults.yaml`):
 
 | Key | Meaning |
@@ -597,6 +603,7 @@ Algorithms here are **reimplemented in Python** from public papers and OSS tools
 - Tech data: wire R is sheet resistance / width and pitches follow the sky130A tech LEF. A PDK cache written by an older version (`tech_version` < 2) is corrected automatically when loaded.
 - Static IR only (no VCD / vector / package RLC / thermal co-sim).
 - STA is dual-corner NLDM + Elmore, not CCS / SI / extracted SPEF signoff.
+- Timing optimization does not change logic beyond associative AND/OR/XOR chains (no general resynthesis, no useful skew). Without an incremental router, post-route ECO re-routes the whole design.
 - Pico DRC can take tens of minutes (width-aware geometry + OBS).
 - Headline DRC uses `pass_on` types; enclosure / min-width / offgrid are reported but may not increment that count. Wires are drawn with half-width end extensions and every via gets landing pads on both metals (multi-layer jumps become stacks), so counts are stricter than in versions before this change. The legacy 2 um `short_gcell` proxy is off by default.
 - Hold: with `propagated` clock latency, input-port-to-flop paths with no SDC input delay usually show hold violations equal to the clock tree latency; set a minimum input delay in the SDC to model the external launch.
