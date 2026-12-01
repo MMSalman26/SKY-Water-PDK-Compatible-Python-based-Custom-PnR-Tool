@@ -110,6 +110,12 @@ placement:
   timing_net_weight: 2.0
   timing_criticality_exponent: 8.0
   timing_update_overflows: [0.6, 0.4, 0.25, 0.15]
+  routability_driven: true  # ePlace: RUDY congestion estimate, inflate cells in hot bins (RePlAce)
+  routability_update_overflows: [0.3, 0.2]
+  routability_target: 1.5   # RUDY demand / track supply above which a bin's cells are inflated
+  routability_max_inflation: 2.5
+  routability_detour: 1.3
+  routability_supply_derate: 0.7
   detailed_placement: true  # global moves into whitespace + swaps after legalization
   detailed_passes: 2
   refine_passes: 2      # adjacent in-row swaps that cut HPWL

@@ -146,3 +146,17 @@ def test_clock_port_starts_mid_left_edge():
     pos = assign_port_positions(design)
     x, y = pos["clk"]
     assert x == 0.0 and 8.0 <= y <= 12.0
+
+
+def test_rudy_ratio_peaks_where_nets_overlap():
+    from pnr_tool.algorithms.eplace import _rudy_ratio
+
+    # 4 cells, two nets crossing the left half, nothing on the right
+    xs = np.array([1.0, 9.0, 1.0, 9.0])
+    ys = np.array([1.0, 1.0, 9.0, 9.0])
+    v = np.concatenate([xs, ys])
+    mem = np.array([0, 2, 0, 2], dtype=np.intp)  # two vertical nets at x=1
+    nid = np.array([0, 0, 1, 1], dtype=np.intp)
+    r = _rudy_ratio(v, 4, np.zeros(0), np.zeros(0), mem, nid, 2, 4, 0.0, 0.0, 20.0, 20.0, 1.0, 1.0, 1.0)
+    assert r[0, :2].max() > 0
+    assert r[3, :].max() == 0

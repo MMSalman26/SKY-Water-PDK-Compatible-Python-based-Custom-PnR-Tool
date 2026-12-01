@@ -163,6 +163,17 @@ class ElectrostaticPlacement(PlacementAlgorithm):
         td = max(td, util)
         dens = _Density(m, minx, miny, die_w, die_h, widths, heights, td)
 
+        # Routability-driven mode (RePlAce): once the placement has mostly
+        # spread, estimate routing demand with RUDY, inflate cells in bins
+        # whose demand exceeds the track supply, and keep spreading.
+        rd_on = bool(pc.get("routability_driven", True)) and n_nets > 0
+        rd_marks = sorted((float(v) for v in (pc.get("routability_update_overflows") or [0.3, 0.2])), reverse=True)
+        rd_target = float(pc.get("routability_target", 1.5))
+        rd_max = float(pc.get("routability_max_inflation", 2.5))
+        sup_h, sup_v = _track_supply(design, config)
+        infl = np.ones(n)
+        rd_log: List[Dict[str, Any]] = []
+
         # --- initial placement: cluster at centre (ePlace mIP stand-in) --------
         rng = np.random.default_rng(seed)
         cx0 = np.full(n, minx + die_w / 2) + rng.normal(0, die_w * 0.02, n)
@@ -263,6 +274,35 @@ class ElectrostaticPlacement(PlacementAlgorithm):
                     td_marks.pop(0)
                 update_timing_weights(u, ovf)
                 g_v = total_grad(v, lam, gamma)
+            if rd_on and rd_marks and ovf <= rd_marks[0]:
+                while rd_marks and ovf <= rd_marks[0]:
+                    rd_marks.pop(0)
+                ratio = _rudy_ratio(u, n, fx_arr, fy_arr, mem_a, nid_a, n_nets, m, minx, miny, die_w, die_h,
+                                    sup_h, sup_v, float(pc.get("routability_detour", 1.3)))
+                bx = np.clip(((u[:n] - minx) / bw).astype(int), 0, m - 1)
+                by = np.clip(((u[n:] - miny) / bh).astype(int), 0, m - 1)
+                r_cell = ratio[bx, by]
+                grow = np.clip((r_cell / rd_target) ** 2.33, 1.0, rd_max)
+                new = np.minimum(infl * grow, rd_max)
+                # never use more than half of the whitespace for inflation
+                budget = 0.5 * max(td * die_w * die_h - float(np.sum(areas)), 0.0)
+                extra = float(np.sum(areas * (new - 1.0)))
+                if extra > budget > 0:
+                    new = 1.0 + (new - 1.0) * (budget / extra)
+                elif budget <= 0:
+                    new = infl
+                hot = int(np.sum(ratio > rd_target))
+                rd_log.append({"overflow": round(ovf, 3), "max_ratio": round(float(ratio.max()), 3),
+                               "hot_bins": hot, "inflated_cells": int(np.sum(new > infl + 1e-6))})
+                if np.any(new > infl + 1e-6):
+                    infl = new
+                    dens = _Density(m, minx, miny, die_w, die_h, widths * infl, heights, td)
+                    best = None
+                    min_ovf = float("inf")
+                    a_k = 1.0
+                    v = u.copy()
+                    g_v = total_grad(v, lam, gamma)
+                    continue
             if ovf <= target_overflow and it > 20:
                 break
             # Diverging (overflow climbing back well above its minimum): restart
@@ -283,6 +323,9 @@ class ElectrostaticPlacement(PlacementAlgorithm):
             "target_density": round(td, 3),
             "hpwl_um": round(float(_hpwl(u, n, fx_arr, fy_arr, mem_a, nid_a, n_nets)), 1),
         }
+        if rd_on:
+            design.meta["eplace"]["routability_updates"] = rd_log
+            design.meta["eplace"]["inflated_area_ratio"] = round(float(np.sum(areas * infl) / np.sum(areas)), 4)
         if td_on:
             design.meta["eplace"]["timing_updates"] = td_log
             design.meta["eplace"]["weighted_nets"] = int(np.sum(net_w > base_w * 1.01))
@@ -401,6 +444,63 @@ def _b2b_initial(
         sol, _info = cg(mat, rhs, x0=c, rtol=1e-6, maxiter=200, M=diags(1.0 / diag))
         c = sol
     return c
+
+
+# ---------------------------------------------------------------- routability
+
+
+def _track_supply(design: DesignObject, config: Dict[str, Any]) -> Tuple[float, float]:
+    """Routing track length per unit area (1/um) in each direction."""
+    rc = config.get("routing", {}) or {}
+    layers = (design.tech or {}).get("layers") or {}
+    scale = rc.get("layer_capacity_scale") or {}
+    derate = float((config.get("placement", {}) or {}).get("routability_supply_derate", 0.7))
+    # met1 sits on top of the cells' own rails and pins: count a quarter of it
+    pin_layer = {"met1": 0.25}
+
+    def supply(names: Any, fallback: List[str]) -> float:
+        total = 0.0
+        for name in list(names or fallback):
+            p = float((layers.get(name) or {}).get("pitch_um") or 0.0)
+            if p > 0:
+                total += float(scale.get(name, 1.0)) * pin_layer.get(name, 1.0) / p
+        return total * derate
+
+    return (supply(rc.get("horizontal_layers"), ["met1", "met3", "met5"]),
+            supply(rc.get("vertical_layers"), ["met2", "met4"]))
+
+
+def _rudy_ratio(
+    v: np.ndarray, n: int, fx: np.ndarray, fy: np.ndarray, mem: np.ndarray, nid: np.ndarray,
+    n_nets: int, m: int, minx: float, miny: float, w: float, h: float,
+    sup_h: float, sup_v: float, detour: float,
+) -> np.ndarray:
+    """RUDY demand / track supply per bin (max of the two directions).
+
+    Each net's horizontal wire (bbox width) and vertical wire (bbox height) is
+    spread evenly over the bins its bounding box covers (Spindler & Johannes,
+    DATE'07).
+    """
+    bw, bh = w / m, h / m
+    xs = np.concatenate([v[:n], fx])[mem]
+    ys = np.concatenate([v[n:], fy])[mem]
+    xmax, xmin = _net_max_min(xs, nid, n_nets)
+    ymax, ymin = _net_max_min(ys, nid, n_nets)
+    i0 = np.clip(((xmin - minx) / bw).astype(int), 0, m - 1)
+    i1 = np.clip(((xmax - minx) / bw).astype(int), 0, m - 1)
+    j0 = np.clip(((ymin - miny) / bh).astype(int), 0, m - 1)
+    j1 = np.clip(((ymax - miny) / bh).astype(int), 0, m - 1)
+    cover = (i1 - i0 + 1) * (j1 - j0 + 1)
+    out = np.zeros((m, m))
+    for length, sup in ((xmax - xmin, sup_h), (ymax - ymin, sup_v)):
+        val = length * detour / cover / (bw * bh) / max(sup, 1e-9)
+        diff = np.zeros((m + 1, m + 1))
+        np.add.at(diff, (i0, j0), val)
+        np.add.at(diff, (i1 + 1, j0), -val)
+        np.add.at(diff, (i0, j1 + 1), -val)
+        np.add.at(diff, (i1 + 1, j1 + 1), val)
+        out = np.maximum(out, np.cumsum(np.cumsum(diff, axis=0), axis=1)[:m, :m])
+    return out
 
 
 # ------------------------------------------------------------------ wirelength
