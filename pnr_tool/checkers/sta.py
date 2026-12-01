@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Tuple
 
 import networkx as nx
+import numpy as np
 
 from pnr_tool.checkers.sdc import (
     is_false_path,
@@ -16,6 +17,7 @@ from pnr_tool.checkers.sdc import (
     port_output_delay_ns,
 )
 from pnr_tool.design.object import DesignObject
+from pnr_tool.pdk.tech import layer_rc_per_um
 from pnr_tool.pdk.lib_parser import (
     async_constraint_pins,
     lookup_cell_delay,
@@ -57,18 +59,39 @@ def _pin_xy(design: DesignObject, inst: str, pin: str) -> Optional[Point]:
     )
 
 
+# (tech, {(layer, width): (r_per_um, c_per_um)}). Reset by run_sta and the
+# electricals builders so a tech edited between runs is never served stale.
+_RC_MEMO: List[Any] = [None, {}]
+
+
+def _reset_rc_memo() -> None:
+    _RC_MEMO[0] = None
+    _RC_MEMO[1] = {}
+
+
+def _rc_per_um(tech: dict, layer: str, width_um: Any) -> Tuple[float, float]:
+    if _RC_MEMO[0] is not tech:
+        _RC_MEMO[0] = tech
+        _RC_MEMO[1] = {}
+    key = (layer, width_um)
+    try:
+        got = _RC_MEMO[1].get(key)
+    except TypeError:  # unhashable width
+        return layer_rc_per_um(tech, layer, width_um)
+    if got is None:
+        got = _RC_MEMO[1][key] = layer_rc_per_um(tech, layer, width_um)
+    return got
+
+
 def _seg_rc(seg: dict, tech: dict, default_layer: str = "met2") -> Tuple[float, float, str]:
     """Width-aware R/C for a routed segment. Returns (R_ohm, C_F, layer)."""
     layers = tech.get("layers", {})
-    width_ref = float(tech.get("width_ref_um", 0.14))
     length = abs(float(seg.get("x2", 0)) - float(seg.get("x1", 0))) + abs(
         float(seg.get("y2", 0)) - float(seg.get("y1", 0))
     )
     layer = str(seg.get("layer", default_layer))
-    info = layers.get(layer, layers.get(default_layer, {}))
-    width = float(seg.get("width_um") or info.get("width_um") or info.get("pitch_um") or width_ref)
-    r_per = float(info.get("r_per_um", 0.125)) * (width_ref / max(width, 1e-9))
-    c_per = float(info.get("c_per_um", 0.14e-15)) * (max(width, 1e-9) / max(width_ref, 1e-9))
+    rc_layer = layer if layer in layers else default_layer
+    r_per, c_per = _rc_per_um(tech, rc_layer, seg.get("width_um"))
     return r_per * length, c_per * length, layer
 
 
@@ -115,28 +138,45 @@ def _ss_delay_scale(design: DesignObject) -> float:
 
 
 def _topo_order(g: nx.DiGraph, cell_names: List[str]) -> Tuple[List[str], int]:
-    """Topological order; break combinational SCCs instead of random order."""
-    broken = 0
-    work = g.copy()
+    """Topological order of the combinational graph.
+
+    Sequential launch points are already cut out of ``g`` (see ``run_sta``), so
+    any cycle left is a real combinational loop. Each one is broken by removing
+    an edge inside the strongly connected component, repeatedly, until the graph
+    is acyclic. Never falls back to netlist order.
+    """
     try:
-        return list(nx.topological_sort(work)), 0
+        return list(nx.topological_sort(g)), 0
     except nx.NetworkXUnfeasible:
         pass
-    for scc in list(nx.strongly_connected_components(work)):
-        if len(scc) < 2:
-            continue
-        nodes = list(scc)
-        # Drop one back-edge from the last node in the component
-        u = nodes[-1]
-        for v in list(work.successors(u)):
-            if v in scc:
+    work = g.copy()
+    broken = 0
+    while True:
+        sccs = [scc for scc in nx.strongly_connected_components(work) if len(scc) > 1]
+        self_loops = list(nx.selfloop_edges(work))
+        if not sccs and not self_loops:
+            break
+        for u, v in self_loops:
+            work.remove_edge(u, v)
+            broken += 1
+        for scc in sccs:
+            cycle = nx.find_cycle(work.subgraph(scc))
+            u, v = cycle[-1][0], cycle[-1][1]
+            if work.has_edge(u, v):
                 work.remove_edge(u, v)
                 broken += 1
-                break
-    try:
-        return list(nx.topological_sort(work)), broken
-    except nx.NetworkXUnfeasible:
-        return list(cell_names), broken
+    return list(nx.topological_sort(work)), broken
+
+
+_LAUNCH_OUTPUTS = frozenset({"Q", "QN", "Q_N"})
+
+
+def _is_launch_cell(cell: dict) -> bool:
+    """Sequential cell whose outputs are all clock-launched (flop Q / Q_N)."""
+    if not cell.get("is_sequential"):
+        return False
+    outs = [p.upper() for p in _default_output_pins(cell)]
+    return bool(outs) and all(o in _LAUNCH_OUTPUTS for o in outs)
 
 
 def _apply_wire_model(delay_ns: float, wire_model: str) -> float:
@@ -149,6 +189,7 @@ def _lumped_net_electricals(
     design: DesignObject,
 ) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
     """Legacy whole-net π-Elmore (fallback / lumped_elmore mode)."""
+    _reset_rc_memo()
     layers = design.tech.get("layers", {})
     default_layer = "met2"
     loads: Dict[str, float] = {}
@@ -188,9 +229,7 @@ def _lumped_net_electricals(
                 xs = [float(instances[p[0]]["x"]) for p in placed]
                 ys = [float(instances[p[0]]["y"]) for p in placed]
                 eff_len = (max(xs) - min(xs)) + (max(ys) - min(ys))
-                tech_l = layers.get(default_layer, {})
-                r_per = float(tech_l.get("r_per_um", 0.125))
-                c_per = float(tech_l.get("c_per_um", 0.14e-15))
+                r_per, c_per = layer_rc_per_um(design.tech, default_layer)
                 r_total = r_per * eff_len
                 c_wire_f = c_per * eff_len
 
@@ -211,6 +250,7 @@ def _tree_net_electricals(
     Dict[str, Dict[PinKey, float]],
 ]:
     """Per-net load + per-sink tree Elmore / slew from routed segment graph."""
+    _reset_rc_memo()
     layers = design.tech.get("layers", {})
     default_layer = "met2"
     loads: Dict[str, float] = {}
@@ -263,9 +303,9 @@ def _tree_net_electricals(
         if root not in adj:
             best = min(adj.keys(), key=lambda p: abs(p[0] - root[0]) + abs(p[1] - root[1]))
             dist = abs(best[0] - root[0]) + abs(best[1] - root[1])
-            tech_l = layers.get(default_layer, {})
-            r = float(tech_l.get("r_per_um", 0.125)) * max(dist, snap)
-            c = float(tech_l.get("c_per_um", 0.14e-15)) * max(dist, snap)
+            r_per_d, c_per_d = layer_rc_per_um(design.tech, default_layer)
+            r = r_per_d * max(dist, snap)
+            c = c_per_d * max(dist, snap)
             adj[root].append((best, r, c))
             adj[best].append((root, r, c))
 
@@ -291,16 +331,25 @@ def _tree_net_electricals(
         # Pin capacitances attached to nearest tree nodes
         pin_c_at: Dict[Point, float] = defaultdict(float)
         pin_at_node: Dict[PinKey, Point] = {}
+        node_list = list(parent.keys())
+        node_xy = None
+        if len(node_list) * len(pins) > 4096:
+            # vectorised argmin: same distance expression, first minimum wins
+            node_xy = np.array(node_list, dtype=float)
         for inst, pin in pins:
             if (inst, pin) == (driver[0], driver[1]):
                 continue
             xy = _pin_xy(design, inst, pin)
             if xy is None or not parent:
                 continue
-            node = min(
-                parent.keys(),
-                key=lambda p: abs(p[0] - xy[0]) + abs(p[1] - xy[1]),
-            )
+            if node_xy is not None:
+                dist = np.abs(node_xy[:, 0] - xy[0]) + np.abs(node_xy[:, 1] - xy[1])
+                node = node_list[int(np.argmin(dist))]
+            else:
+                node = min(
+                    parent.keys(),
+                    key=lambda p: abs(p[0] - xy[0]) + abs(p[1] - xy[1]),
+                )
             pin_at_node[(inst, pin)] = node
             pin_c_at[node] += _pin_cap(design, inst, pin) * 1e-12
 
@@ -406,8 +455,152 @@ def _timing_sense(cell: dict, related: str, out_pin: str) -> str:
     return "positive_unate"
 
 
-def _cts_timing(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
+_CLK_BUF_HINTS = ("clkbuf", "clkinv", "buf_", "inv_", "clkdlybuf", "clkdlyinv")
+
+
+def _clock_buffer_pins(design: DesignObject, inst: str) -> Optional[Tuple[str, str]]:
+    """(input pin, output pin) if ``inst`` is a single-input single-output buffer/inverter."""
+    info = design.cells.get(inst)
+    if info is None:
+        return None
+    ctype = str(info.get("cell_type", ""))
+    if not any(h in ctype for h in _CLK_BUF_HINTS):
+        return None
+    pins = design.library.get("cells", {}).get(ctype, {}).get("pins", {})
+    ins = [p for p, i in pins.items() if i.get("direction") == "input"]
+    outs = [p for p, i in pins.items() if i.get("direction") == "output"]
+    if len(ins) != 1 or len(outs) != 1:
+        return None
+    return ins[0], outs[0]
+
+
+def _net_driver(design: DesignObject, net: str) -> Optional[Tuple[str, str]]:
+    """The net's driver pin; falls back to the first output pin when drivers
+    have not been inferred yet (e.g. right after CTS rewires a net)."""
+    ninfo = design.nets.get(net, {})
+    drv = ninfo.get("driver")
+    if drv:
+        return (drv[0], drv[1])
+    lib = design.library.get("cells", {})
+    for inst, pin in ninfo.get("pins", []) or []:
+        if str(inst).startswith("PORT:"):
+            if (design.ports.get(str(inst).split(":", 1)[1]) or {}).get("direction") == "input":
+                return (inst, pin)
+            continue
+        ctype = design.cells.get(inst, {}).get("cell_type", "")
+        if (lib.get(ctype, {}).get("pins", {}).get(pin, {}) or {}).get("direction") == "output":
+            return (inst, pin)
+    return None
+
+
+def _propagated_clock(
+    design: DesignObject,
+    loads: Optional[Dict[str, float]] = None,
+    sink_delay: Optional[Dict[str, Dict[PinKey, float]]] = None,
+    sink_slew: Optional[Dict[str, Dict[PinKey, float]]] = None,
+) -> Dict[str, Any]:
+    """Per-sink clock arrival by walking the real clock network.
+
+    Every sequential clock pin is traced up through buffers/inverters to its
+    source. Arrivals then propagate down: each buffer's NLDM delay at its
+    actual input slew and output load, plus the routed (tree Elmore) wire
+    delay to each pin. Works for trees built by CTS and for buffers already
+    in the netlist, and gives the buffer path of each sink for CRPR.
+    """
+    lib_cells = design.library.get("cells", {})
+    loads = loads or {}
+    sink_delay = sink_delay or {}
+    sink_slew = sink_slew or {}
+    r_per, c_per = layer_rc_per_um(design.tech, "met2")
+
+    def wire(net: str, inst: str, pin: str, src: Optional[Point]) -> float:
+        d = (sink_delay.get(net) or {}).get((inst, pin))
+        if d is not None:
+            return float(d)
+        dst = _pin_xy(design, inst, pin)
+        if src is None or dst is None:
+            return 0.0
+        dist = abs(src[0] - dst[0]) + abs(src[1] - dst[1])
+        return 0.69 * (r_per * dist) * (c_per * dist * 0.5) * 1e9
+
+    def net_load(net: str) -> float:
+        if net in loads:
+            return float(loads[net])
+        return sum(_pin_cap(design, i, p) for i, p in design.nets.get(net, {}).get("pins", []))
+
+    # clock sinks: clock pins of launch cells
+    sinks: List[Tuple[str, str, str]] = []
+    for inst, info in design.cells.items():
+        cell = lib_cells.get(info.get("cell_type", ""), {})
+        if not _is_launch_cell(cell):
+            continue
+        cp = _clock_pin(cell)
+        net = (info.get("pins") or {}).get(cp) if cp else None
+        if net:
+            sinks.append((inst, cp, net))
+
+    arr: Dict[str, Tuple[float, float, List[str]]] = {}  # net -> (arrival, slew, buffer path)
+    node_arr: Dict[str, float] = {"__clkport__": 0.0}  # buffer -> arrival at its output
+
+    def net_arrival(net: str, depth: int = 0) -> Tuple[float, float, List[str]]:
+        if net in arr:
+            return arr[net]
+        arr[net] = (0.0, 0.05, [])  # cycle guard
+        drv = _net_driver(design, net)
+        res = (0.0, 0.05, [])
+        if drv and depth < 64:
+            inst, out_pin = drv
+            bp = _clock_buffer_pins(design, inst)
+            if bp is not None:
+                in_pin = bp[0]
+                in_net = (design.cells[inst].get("pins") or {}).get(in_pin)
+                if in_net:
+                    a_in, s_in, path = net_arrival(in_net, depth + 1)
+                    src = None
+                    d_in = _net_driver(design, in_net)
+                    if d_in:
+                        src = _pin_xy(design, d_in[0], d_in[1])
+                    a_in += wire(in_net, inst, in_pin, src)
+                    ws = (sink_slew.get(in_net) or {}).get((inst, in_pin))
+                    if ws is not None:
+                        s_in = _combine_slew(s_in, float(ws))
+                    cell = lib_cells.get(design.cells[inst]["cell_type"], {})
+                    d, so = lookup_cell_delay(cell, in_pin, out_pin, s_in, net_load(net), "rise")
+                    res = (a_in + d, so, path + [inst])
+        arr[net] = res
+        if res[2]:
+            node_arr[res[2][-1]] = res[0]
+        return res
+
+    lat: Dict[str, float] = {}
+    slew_out: Dict[str, float] = {}
+    paths: Dict[str, List[str]] = {}
+    for inst, cp, net in sinks:
+        a, s_net, path = net_arrival(net)
+        src = None
+        drv = _net_driver(design, net)
+        if drv:
+            src = _pin_xy(design, drv[0], drv[1])
+        lat[inst] = a + wire(net, inst, cp, src)
+        ws = (sink_slew.get(net) or {}).get((inst, cp))
+        slew_out[inst] = _combine_slew(s_net, float(ws)) if ws is not None else s_net
+        paths[inst] = ["__clkport__"] + path
+    return {"lat": lat, "path": paths, "slew": slew_out, "node_arr": node_arr}
+
+
+def _cts_timing(
+    design: DesignObject,
+    config: Dict[str, Any],
+    loads: Optional[Dict[str, float]] = None,
+    sink_delay: Optional[Dict[str, Dict[PinKey, float]]] = None,
+    sink_slew: Optional[Dict[str, Dict[PinKey, float]]] = None,
+) -> Dict[str, Any]:
     """CTS launch latency, slew, and root→sink buffer path (for CRPR)."""
+    sta_cfg = config.get("sta", {}) or {}
+    if not sta_cfg.get("use_cts_latency", True):
+        return {"lat": {}, "path": {}, "slew": {}}
+    if str(sta_cfg.get("clock_latency_model", "propagated")) == "propagated":
+        return _propagated_clock(design, loads, sink_delay, sink_slew)
     lat = _cts_latency_map(design, config)
     paths: Dict[str, List[str]] = {}
     slew: Dict[str, float] = {}
@@ -452,6 +645,16 @@ def _crpr_ns(
     lat_map = cts.get("lat") or {}
     lat_l = float(lat_map.get(launch or "", 0.0))
     lat_c = float(lat_map.get(capture, 0.0))
+    node_arr = cts.get("node_arr")
+    if node_arr is not None:
+        # exact: the clock arrival at the last buffer both paths share
+        if launch == capture:
+            shared = lat_c
+        elif common and launch:
+            shared = float(node_arr.get(p_c[common - 1], 0.0))
+        else:
+            shared = 0.0
+        return max(0.0, shared * max(0.0, rc_max - rc_min))
     denom = max(max(len(p_l), len(p_c)), 1)
     frac = common / denom if common else (1.0 if launch == capture else 0.35)
     shared = min(lat_l, lat_c) if launch else lat_c
@@ -467,9 +670,7 @@ def _cts_latency_map(design: DesignObject, config: Dict[str, Any]) -> Dict[str, 
     tree = design.clock_tree or {}
     clock_nets = tree.get("clock_nets", {})
     layers = design.tech.get("layers", {})
-    met2 = layers.get("met2", {})
-    r_per = float(met2.get("r_per_um", 0.125))
-    c_per = float(met2.get("c_per_um", 0.14e-15))
+    r_per, c_per = layer_rc_per_um(design.tech, "met2")
     lib_cells = design.library.get("cells", {})
 
     lat: Dict[str, float] = {}
@@ -626,8 +827,15 @@ def _find_launch_flop(
 
 
 def run_sta(
-    design: DesignObject, config: Dict[str, Any], clock_period_ns: float = 10.0
+    design: DesignObject,
+    config: Dict[str, Any],
+    clock_period_ns: float = 10.0,
+    _exclude_launch: Optional[frozenset] = None,
+    _depth: int = 0,
 ) -> Dict[str, Any]:
+    """Run STA. ``_exclude_launch``/``_depth`` are internal (false-path re-timing)."""
+    _reset_rc_memo()
+    exclude_launch = _exclude_launch or frozenset()
     sta_cfg = config.get("sta", {})
     setup_fb = float(sta_cfg.get("setup_ns", 0.05))
     hold_fb = float(sta_cfg.get("hold_ns", 0.02))
@@ -672,7 +880,7 @@ def run_sta(
         }
 
     driver_nets = _driver_pin_nets(design)
-    cts = _cts_timing(design, config)
+    cts = _cts_timing(design, config, loads, sink_delay, sink_slew_map)
     clk_lat = cts.get("lat") or {}
     clk_slew = cts.get("slew") or {}
 
@@ -685,6 +893,11 @@ def run_sta(
             slew[key] = 0.05
             sense_at[key] = "rise"
 
+    launch_cells = {
+        inst
+        for inst, info in design.cells.items()
+        if _is_launch_cell(lib_cells.get(info["cell_type"], {}))
+    }
     g = nx.DiGraph()
     for inst in design.cells:
         g.add_node(inst)
@@ -701,24 +914,74 @@ def run_sta(
             if str(s_inst).startswith("PORT:"):
                 continue
             if d_inst in design.cells and s_inst in design.cells:
+                # Flop inputs are timing endpoints: their arrival is written when
+                # the driver is processed, and Q depends only on the clock. An
+                # edge here would turn every register feedback loop into a cycle.
+                if s_inst in launch_cells:
+                    continue
                 g.add_edge(d_inst, s_inst, net=net, d_pin=d_pin, s_pin=s_pin)
+
+    # Rise and fall are propagated separately (OpenSTA style). Per pin:
+    #   rf_max[k] = {"rise": t, "fall": t}   latest arrival per transition
+    #   rf_min[k]                            earliest arrival per transition
+    #   rf_smax / rf_smin                    slew that goes with each
+    # ``at_max``/``at_min``/``slew``/``sense_at`` keep the worst-of-both view
+    # that the checks and reports below read.
+    RF = ("rise", "fall")
+    rf_max: Dict[PinKey, Dict[str, float]] = {}
+    rf_min: Dict[PinKey, Dict[str, float]] = {}
+    rf_smax: Dict[PinKey, Dict[str, float]] = {}
+    rf_smin: Dict[PinKey, Dict[str, float]] = {}
+    rf_pred: Dict[PinKey, Dict[str, Tuple[PinKey, str]]] = {}
+
+    def _set_rf(key: PinKey, tmax: Dict[str, float], tmin: Dict[str, float],
+                smax: Dict[str, float], smin: Dict[str, float]) -> None:
+        rf_max[key], rf_min[key], rf_smax[key], rf_smin[key] = tmax, tmin, smax, smin
+
+    def _merge_sink(key: PinKey, tmax: Dict[str, float], tmin: Dict[str, float],
+                    smax: Dict[str, float], smin: Dict[str, float], src: PinKey) -> bool:
+        """Fold one driver's arrivals into a sink pin; True if its max view changed."""
+        cur_max = rf_max.setdefault(key, {r: -math.inf for r in RF})
+        cur_min = rf_min.setdefault(key, {r: math.inf for r in RF})
+        cur_smax = rf_smax.setdefault(key, {r: 0.05 for r in RF})
+        cur_smin = rf_smin.setdefault(key, {r: 0.05 for r in RF})
+        preds = rf_pred.setdefault(key, {})
+        changed = False
+        for r in RF:
+            if tmax[r] > cur_max[r]:
+                cur_max[r] = tmax[r]
+                cur_smax[r] = smax[r]
+                preds[r] = (src, r)
+                changed = True
+            if tmin[r] < cur_min[r]:
+                cur_min[r] = tmin[r]
+                cur_smin[r] = smin[r]
+        return changed
+
+    def _summarize(key: PinKey) -> None:
+        tmax, tmin = rf_max[key], rf_min[key]
+        worst = "rise" if tmax["rise"] >= tmax["fall"] else "fall"
+        at_max[key] = tmax[worst]
+        at_min[key] = min(tmin["rise"], tmin["fall"])
+        slew[key] = rf_smax[key][worst]
+        sense_at[key] = worst
 
     for net, ninfo in design.nets.items():
         driver = ninfo.get("driver")
         if driver and str(driver[0]).startswith("PORT:"):
+            port_name = str(driver[0]).split(":", 1)[1]
+            din = port_input_delay_ns(sdc, port_name, 0.0)
             for s_inst, s_pin in ninfo.get("pins", []):
                 if str(s_inst).startswith("PORT:"):
                     continue
                 key = (s_inst, s_pin)
                 wd = sink_delay.get(net, {}).get(key, elmore.get(net, 0.0))
                 ws = sink_slew_map.get(net, {}).get(key, wire_slew.get(net, 0.0))
-                din = 0.0
-                if str(s_inst).startswith("PORT:"):
-                    din = 0.0
-                at_max[key] = din + wd * rc_max
-                at_min[key] = din + wd * rc_min
-                slew[key] = 0.05 + ws
-                sense_at[key] = "rise"
+                tmax = {r: din + wd * rc_max for r in RF}
+                tmin = {r: din + wd * rc_min for r in RF}
+                sl = {r: 0.05 + ws for r in RF}
+                _set_rf(key, tmax, tmin, sl, dict(sl))
+                _summarize(key)
                 pred[key] = (driver[0], driver[1])
 
     order, loops_broken = _topo_order(g, list(design.cells.keys()))
@@ -735,6 +998,7 @@ def run_sta(
         out_pins = _default_output_pins(cell) or ["Y", "X", "Q"]
         is_seq = cell.get("is_sequential", False)
         clk_pin = _clock_pin(cell)
+        scale_max = ss_scale if (ss_scale != 1.0 and cell_max is cell_min) else 1.0
 
         for op in out_pins:
             driven_net = driver_nets.get((inst, op))
@@ -762,75 +1026,83 @@ def run_sta(
             else:
                 load = load_raw
 
-            if is_seq and op.upper() in ("Q", "QN") and clk_pin:
+            out_max = {r: -math.inf for r in RF}
+            out_min = {r: math.inf for r in RF}
+            out_smax = {r: 0.05 for r in RF}
+            out_smin = {r: 0.05 for r in RF}
+            out_cell_d = {r: 0.0 for r in RF}
+            out_pred: Dict[str, PinKey] = {}
+
+            if is_seq and op.upper() in _LAUNCH_OUTPUTS and clk_pin:
                 in_slew = float(clk_slew.get(inst, 0.05))
                 drM, dfM, sr, sf = _lookup_delay_pair(cell_max, clk_pin, op, in_slew, load)
-                drN, dfN, _, _ = _lookup_delay_pair(cell_min, clk_pin, op, in_slew, load)
+                drN, dfN, srN, sfN = _lookup_delay_pair(cell_min, clk_pin, op, in_slew, load)
                 if drM == 0.05 and dfM == 0.05:
                     drM = dfM = 0.15 * ss_scale
                     sr = sf = in_slew
-                elif ss_scale != 1.0 and cell_max is cell_min:
-                    drM *= ss_scale
-                    dfM *= ss_scale
+                else:
+                    drM *= scale_max
+                    dfM *= scale_max
                 launch_late = float(clk_lat.get(inst, 0.0)) * rc_max
                 launch_early = float(clk_lat.get(inst, 0.0)) * rc_min
-                if drM >= dfM:
-                    arr_max = launch_late + drM
-                    out_slew = sr
-                    path_sense_max = "rise"
-                    cell_d = drM
-                else:
-                    arr_max = launch_late + dfM
-                    out_slew = sf
-                    path_sense_max = "fall"
-                    cell_d = dfM
-                arr_min = launch_early + min(drN, dfN)
-                related = clk_pin
-                cell_delay_at[(inst, op)] = cell_d
-                pred[(inst, op)] = (inst, clk_pin)
+                if inst in exclude_launch:
+                    # False-path re-timing: this flop launches nothing.
+                    launch_late, launch_early = -1e9, 1e9
+                out_max = {"rise": launch_late + drM, "fall": launch_late + dfM}
+                out_min = {"rise": launch_early + drN, "fall": launch_early + dfN}
+                out_smax = {"rise": sr, "fall": sf}
+                out_smin = {"rise": srN, "fall": sfN}
+                out_cell_d = {"rise": drM, "fall": dfM}
+                out_pred = {r: (inst, clk_pin) for r in RF}
             else:
                 related_list = related_pins_for_output(cell, op)
                 candidates = related_list or in_pins or ["A"]
-                best_max = -1.0
-                best_min = None
-                best_slew = 0.05
-                related = candidates[0]
-                sense_max = "rise"
-                best_pred: Optional[PinKey] = None
-                best_cell_d = 0.0
                 for rp in candidates:
                     key = (inst, rp)
-                    in_at_max = at_max.get(key, 0.0)
-                    in_at_min = at_min.get(key, in_at_max)
-                    in_slew = slew.get(key, 0.05)
-                    in_sense = sense_at.get(key, "rise")
+                    in_max = rf_max.get(key) or {r: 0.0 for r in RF}
+                    in_min = rf_min.get(key) or {r: in_max[r] for r in RF}
+                    in_smax = rf_smax.get(key) or {r: 0.05 for r in RF}
+                    in_smin = rf_smin.get(key) or {r: 0.05 for r in RF}
                     t_sense = _timing_sense(cell, rp, op)
-                    d_max, d_min, s_out, out_s = _unate_delays(
-                        cell_max, cell_min, rp, op, in_slew, load, in_sense, t_sense, ss_scale
-                    )
-                    cand_max = in_at_max + d_max
-                    cand_min = in_at_min + d_min
-                    if cand_max >= best_max:
-                        best_max = cand_max
-                        best_slew = out_s
-                        related = rp
-                        sense_max = s_out
-                        best_pred = key
-                        best_cell_d = d_max
-                    if best_min is None or cand_min < best_min:
-                        best_min = cand_min
-                arr_max = best_max if best_max >= 0 else 0.0
-                arr_min = best_min if best_min is not None else arr_max
-                out_slew = best_slew
-                path_sense_max = sense_max
-                cell_delay_at[(inst, op)] = best_cell_d
-                if best_pred is not None:
-                    pred[(inst, op)] = best_pred
+                    for r_in in RF:
+                        if t_sense == "negative_unate":
+                            outs = ("fall",) if r_in == "rise" else ("rise",)
+                        elif t_sense == "non_unate":
+                            outs = RF
+                        else:
+                            outs = (r_in,)
+                        dM = _lookup_delay_pair(cell_max, rp, op, in_smax[r_in], load)
+                        dN = _lookup_delay_pair(cell_min, rp, op, in_smin[r_in], load)
+                        for r_out in outs:
+                            k = 0 if r_out == "rise" else 1
+                            d_max = dM[k] * scale_max
+                            d_min = dN[k]
+                            cand_max = in_max[r_in] + d_max
+                            cand_min = in_min[r_in] + d_min
+                            if cand_max > out_max[r_out]:
+                                out_max[r_out] = cand_max
+                                out_smax[r_out] = dM[2 + k]
+                                out_cell_d[r_out] = d_max
+                                out_pred[r_out] = key
+                            if cand_min < out_min[r_out]:
+                                out_min[r_out] = cand_min
+                                out_smin[r_out] = dN[2 + k]
+                for r in RF:
+                    # No timed input at all -> 0; excluded (false-path) inputs stay ~-1e9.
+                    if out_max[r] == -math.inf:
+                        out_max[r] = 0.0
+                    if out_min[r] == math.inf:
+                        out_min[r] = out_max[r]
 
-            at_max[(inst, op)] = arr_max
-            at_min[(inst, op)] = arr_min
-            slew[(inst, op)] = out_slew
-            sense_at[(inst, op)] = path_sense_max
+            key_o = (inst, op)
+            _set_rf(key_o, out_max, out_min, out_smax, out_smin)
+            _summarize(key_o)
+            worst = sense_at[key_o]
+            cell_delay_at[key_o] = out_cell_d[worst]
+            if worst in out_pred:
+                pred[key_o] = out_pred[worst]
+            arr_max, arr_min = at_max[key_o], at_min[key_o]
+            path_sense_max = worst
 
             if driven_net and driven_net in design.nets:
                 for s_inst, s_pin in design.nets[driven_net].get("pins", []):
@@ -843,17 +1115,16 @@ def run_sta(
                     )
                     wd_max = wd * rc_max
                     wd_min = wd * rc_min
-                    sink_max = arr_max + wd_max
-                    sink_min = arr_min + wd_min
-                    sink_slew = _combine_slew(out_slew, ws)
-                    if sink_max > at_max.get(key, -1.0):
-                        at_max[key] = sink_max
-                        slew[key] = sink_slew
-                        sense_at[key] = path_sense_max
-                        pred[key] = (inst, op)
+                    tmax = {r: out_max[r] + wd_max for r in RF}
+                    tmin = {r: out_min[r] + wd_min for r in RF}
+                    smax = {r: _combine_slew(out_smax[r], ws) for r in RF}
+                    smin = {r: _combine_slew(out_smin[r], ws) for r in RF}
+                    prev_worst = at_max.get(key, -math.inf)
+                    _merge_sink(key, tmax, tmin, smax, smin, key_o)
+                    _summarize(key)
+                    if at_max[key] > prev_worst:
+                        pred[key] = key_o
                         net_delay_at[key] = wd_max
-                    if key not in at_min or sink_min < at_min[key]:
-                        at_min[key] = sink_min
 
     for pname, pinfo in design.ports.items():
         if pinfo.get("direction") != "output":
@@ -873,6 +1144,8 @@ def run_sta(
 
     setup_eps: List[dict] = []
     hold_eps: List[dict] = []
+    false_masked: Dict[str, str] = {}  # endpoint -> excluded false-path launch
+    masked_rows: Dict[str, List[dict]] = {}
 
     lat_vals = list(clk_lat.values())
     if lat_vals:
@@ -935,7 +1208,12 @@ def run_sta(
             "crpr_ns": crpr,
             "constraint_ns": constraint_ns,
             "slew_ns": float(slew.get(pkey, 0.05)),
+            "launch": launch,
+            "capture": capture,
         }
+        if pkey in rf_max:
+            row["arrival_rise_ns"] = rf_max[pkey]["rise"] if check in ("setup", "recovery") else rf_min[pkey]["rise"]
+            row["arrival_fall_ns"] = rf_max[pkey]["fall"] if check in ("setup", "recovery") else rf_min[pkey]["fall"]
         if check in ("setup", "recovery"):
             setup_eps.append(row)
         else:
@@ -967,8 +1245,8 @@ def run_sta(
         if launch is None:
             launch = inst
         launch_lat = float(clk_lat.get(launch, cts_summary["mean_ns"]))
-        if is_false_path(sdc, launch, inst):
-            return
+        masked = is_false_path(sdc, launch, inst)
+        n_setup, n_hold = len(setup_eps), len(hold_eps)
         crpr = _crpr_ns(launch, inst, cts, rc_min, rc_max) if use_crpr else 0.0
         mc_setup = multicycle_offset(sdc, launch, inst, "setup", clock_period_ns)
         mc_hold = multicycle_offset(sdc, launch, inst, "hold", clock_period_ns)
@@ -1008,6 +1286,15 @@ def run_sta(
             crpr,
             hold_ns,
         )
+        if masked:
+            # The worst path into this endpoint is a false path, but other
+            # launch points may still reach it. Hold the rows back and re-time
+            # the endpoint with this launch excluded instead of dropping it.
+            key_ep = f"{inst}/{data_pin}"
+            false_masked[key_ep] = launch
+            masked_rows[key_ep] = setup_eps[n_setup:] + hold_eps[n_hold:]
+            del setup_eps[n_setup:]
+            del hold_eps[n_hold:]
 
     for inst, info in design.cells.items():
         cell = lib_cells.get(info["cell_type"], {})
@@ -1068,6 +1355,39 @@ def run_sta(
             crpr,
             hold_fb,
         )
+
+    fp_reruns = 0
+    max_reruns = int(sta_cfg.get("false_path_reruns", 8))
+    if false_masked:
+        by_launch: Dict[str, List[str]] = defaultdict(list)
+        for ep, launch in false_masked.items():
+            by_launch[launch].append(ep)
+        for launch, eps in sorted(by_launch.items()):
+            if _depth >= 3 or fp_reruns >= max_reruns:
+                # Budget exhausted: report pessimistically rather than hide.
+                break
+            fp_reruns += 1
+            sub_res = run_sta(
+                design,
+                config,
+                clock_period_ns=clock_period_ns,
+                _exclude_launch=exclude_launch | {launch},
+                _depth=_depth + 1,
+            )
+            wanted = set(eps)
+            for row in sub_res.get("_rows", []):
+                if row["endpoint"] in wanted and row["arrival_ns"] > -1e8 and row["arrival_ns"] < 1e8:
+                    row = dict(row)
+                    row["false_path_excluded"] = sorted(exclude_launch | {launch})
+                    (setup_eps if row["check"] in ("setup", "recovery") else hold_eps).append(row)
+            for ep in eps:
+                false_masked.pop(ep, None)
+    fp_unresolved = len(false_masked)
+    for ep in false_masked:
+        # Re-timing budget exhausted: keep the (pessimistic) rows, flagged.
+        for row in masked_rows.get(ep, []):
+            row["false_path_pessimistic"] = True
+            (setup_eps if row["check"] in ("setup", "recovery") else hold_eps).append(row)
 
     if not setup_eps:
         max_at = max(at_max.values()) if at_max else 0.0
@@ -1170,4 +1490,7 @@ def run_sta(
             "hold_failing": sum(1 for s in hold_eps if s["slack_ns"] < 0),
         },
         "num_at_points": len(at_max),
+        "false_path_reruns": fp_reruns,
+        "false_path_unresolved": fp_unresolved,
+        **({"_rows": setup_eps + hold_eps} if _depth > 0 else {}),
     }

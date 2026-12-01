@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from pnr_tool.algorithms.rows import mirror_local
 from pnr_tool.design.object import DesignObject
 
 _POWER_PIN_USES = frozenset({"POWER", "GROUND"})
@@ -50,7 +51,47 @@ def instance_pin_xy(design: DesignObject, inst: str, pin: str) -> Optional[Tuple
     h = float(placed.get("height") or lib.get("height") or 2.72)
     pinfo = (lib.get("pins") or {}).get(pin, {})
     lx, ly = pin_center_local(pinfo, w, h, pin)
+    lx, ly = mirror_local(lx, ly, w, h, str(placed.get("orientation") or "N"))
     return ox + lx, oy + ly
+
+
+def _chosen_rect(pinfo: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """The pin rect ``pin_center_local`` centres on (first compact one)."""
+    chosen = None
+    for r in pinfo.get("rects") or []:
+        try:
+            x1, y1, x2, y2 = float(r["x1"]), float(r["y1"]), float(r["x2"]), float(r["y2"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        ww, hh = abs(x2 - x1), abs(y2 - y1)
+        if ww > 0 and hh > 0 and ww / max(hh, 1e-9) < 8:
+            return r
+        if chosen is None:
+            chosen = r
+    return chosen
+
+
+def pin_access_rect(
+    design: DesignObject, inst: str, pin: str
+) -> Optional[Tuple[str, Tuple[float, float, float, float]]]:
+    """(layer, absolute bbox) of the pin shape used for access, or None."""
+    placed = design.instances.get(inst)
+    if placed is None:
+        return None
+    ctype = design.cells.get(inst, {}).get("cell_type", "")
+    lib = design.library.get("cells", {}).get(ctype, {})
+    pinfo = (lib.get("pins") or {}).get(pin, {})
+    r = _chosen_rect(pinfo)
+    if r is None:
+        return None
+    w = float(placed.get("width") or lib.get("width") or 1.38)
+    h = float(placed.get("height") or lib.get("height") or 2.72)
+    ori = str(placed.get("orientation") or "N")
+    ox, oy = float(placed["x"]), float(placed["y"])
+    ax, ay = mirror_local(float(r["x1"]), float(r["y1"]), w, h, ori)
+    bx, by = mirror_local(float(r["x2"]), float(r["y2"]), w, h, ori)
+    layer = str(r.get("layer") or "li1")
+    return layer, (ox + min(ax, bx), oy + min(ay, by), ox + max(ax, bx), oy + max(ay, by))
 
 
 def is_power_pin_name(pin: str, pinfo: Optional[Mapping[str, Any]] = None) -> bool:

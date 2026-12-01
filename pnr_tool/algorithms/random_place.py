@@ -18,7 +18,7 @@ class RandomPlacement(PlacementAlgorithm):
     def execute(self, design: DesignObject, config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         place_cfg = config.get("placement", {})
         row_h = float(place_cfg.get("row_height_um", design.tech.get("site_height_um", 2.72)))
-        spacing = float(place_cfg.get("cell_spacing_um", 0.01))
+        spacing = float(place_cfg.get("cell_spacing_um", 0.0))
         seed = int(place_cfg.get("seed", 42))
 
         cells = list(design.cells.keys())
@@ -48,25 +48,27 @@ class RandomPlacement(PlacementAlgorithm):
         xs = minx + rng.uniform(0, die_w, size=n)
         ys = miny + (rng.integers(0, rows, size=n).astype(float)) * row_h
 
-        legalizer = RowLegalizer((minx, miny, minx + die_w, miny + die_h), row_h, spacing=spacing)
+        legalizer = RowLegalizer(
+            (minx, miny, minx + die_w, miny + die_h),
+            row_h,
+            spacing=spacing,
+            site_width=float(design.tech.get("site_width_um", 0.46)),
+        )
         order = rng.permutation(n)
         for i in order:
             lx, ly = legalizer.reserve(float(widths[i]), float(xs[i]), float(ys[i]))
             xs[i] = lx
             ys[i] = ly
 
-        if legalizer.die_area[2] > design.die_area[2] + 1e-6:
-            design.die_area = legalizer.die_area
-            design.meta["die_expanded_by_legalizer"] = True
-        else:
-            design.meta["die_expanded_by_legalizer"] = False
+        design.meta["die_expanded_by_legalizer"] = False
+        design.meta["placement_overflow_cells"] = legalizer.overflow
 
         instances: Dict[str, Dict[str, Any]] = {}
         for i, c in enumerate(cells):
             instances[c] = {
                 "x": float(xs[i]),
                 "y": float(ys[i]),
-                "orientation": "N",
+                "orientation": legalizer.orientation(float(ys[i])),
                 "is_fixed": False,
                 "width": float(widths[i]),
                 "height": float(heights[i]),

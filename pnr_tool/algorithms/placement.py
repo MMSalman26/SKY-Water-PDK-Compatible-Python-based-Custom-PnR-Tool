@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 
 from pnr_tool.algorithms.base import PlacementAlgorithm
+from pnr_tool.algorithms.rows import orientation_for_y, site_width, width_in_sites
 from pnr_tool.algorithms.floorplan import die_is_placeholder, estimate_die_area
 from pnr_tool.design.object import DesignObject
 
@@ -18,7 +19,7 @@ class ForceDirectedPlacement(PlacementAlgorithm):
         place_cfg = config.get("placement", {})
         iterations = int(place_cfg.get("iterations", 60))
         row_h = float(place_cfg.get("row_height_um", design.tech.get("site_height_um", 2.72)))
-        spacing = float(place_cfg.get("cell_spacing_um", 0.01))
+        spacing = float(place_cfg.get("cell_spacing_um", 0.0))
         seed = int(place_cfg.get("seed", 42))
         density_bins = max(4, int(place_cfg.get("density_bins", 24)))
         wl_w = float(place_cfg.get("wirelength_weight", 1.0))
@@ -133,14 +134,33 @@ class ForceDirectedPlacement(PlacementAlgorithm):
             xs = np.clip(xs + step_x, minx, minx + die_w - widths * 0.5)
             ys = np.clip(ys + step_y, miny, miny + die_h - row_h * 0.5)
 
-        # Detailed: snap Y once, then Abacus-style pack per row.
+        # Detailed: snap Y once, then legalize per row.
         ys = np.clip(np.round((ys - miny) / row_h) * row_h + miny, miny, miny + (rows - 1) * row_h)
-        xs, ys = _abacus_legalize(xs, ys, widths, minx, miny, die_w, die_h, row_h, spacing, rows)
+        site = site_width(design)
+        legalizer = str(place_cfg.get("legalizer", "spread")).lower()
         moved = 0
+        if legalizer == "abacus":
+            # displacement-minimizing: cells keep their global x, whitespace stays put
+            from pnr_tool.algorithms.abacus import abacus_legalize
+            from pnr_tool.algorithms.eplace import _swap_refine
+
+            lx, ly, n_over = abacus_legalize(xs, ys, widths, minx, miny, die_w, row_h, rows, site)
+            design.meta["placement_overflow_cells"] = int(n_over)
+            xs, ys = lx, ly
+            if refine_passes and num_nets:
+                xs, moved = _swap_refine(
+                    xs, ys, widths, member_idx, net_id, num_nets, np.zeros(0), np.zeros(0),
+                    n, refine_passes, row_h, miny,
+                )
+            refine_passes = 0
+        else:
+            xs, ys = _abacus_legalize(
+                xs, ys, widths, minx, miny, die_w, die_h, row_h, spacing, rows, site
+            )
         if refine_passes and num_nets:
             xs, ys, moved = _refine_rows(
                 xs, ys, widths, member_idx, net_id, num_nets,
-                minx, miny, die_w, row_h, spacing, rows, refine_passes,
+                minx, miny, die_w, row_h, spacing, rows, refine_passes, site,
             )
         design.meta["placement_refine_moves"] = moved
 
@@ -152,7 +172,7 @@ class ForceDirectedPlacement(PlacementAlgorithm):
             instances[c] = {
                 "x": float(xs[i]),
                 "y": float(ys[i]),
-                "orientation": "N",
+                "orientation": orientation_for_y(float(ys[i]), miny, row_h),
                 "is_fixed": False,
                 "width": float(widths[i]),
                 "height": float(heights[i]),
@@ -171,6 +191,7 @@ def _abacus_legalize(
     row_h: float,
     spacing: float,
     rows: int,
+    site: float = 0.46,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """OpenDP/Abacus-inspired: balance rows, then left-to-right pack by global-x."""
     n = len(xs)
@@ -219,24 +240,56 @@ def _abacus_legalize(
 
     # Abacus pack left→right, then stretch free space so the row fills the die
     # width (rectangular core / corner occupancy instead of a side clump).
+    # Positions are whole sites so every cell sits on the placement grid.
     for r, idxs in enumerate(buckets):
         y = miny + r * row_h
         if not idxs:
             continue
-        total = sum(float(widths[i]) for i in idxs) + spacing * max(0, len(idxs) - 1)
-        slack = max(0.0, die_w - total)
-        gap = spacing + (slack / max(len(idxs) - 1, 1) if len(idxs) > 1 else 0.0)
-        cursor = minx
-        for k, i in enumerate(idxs):
-            w = float(widths[i])
-            place_x = cursor
-            if place_x + w > maxx + 1e-9:
-                place_x = max(minx, maxx - w)
-            out_x[i] = place_x
+        _pack_row_on_sites(idxs, widths, minx, die_w, spacing, site, out_x)
+        for i in idxs:
             out_y[i] = y
-            cursor = place_x + w + (gap if k < len(idxs) - 1 else spacing)
 
     return out_x, out_y
+
+
+def _pack_row_on_sites(
+    idxs: List[int],
+    widths: np.ndarray,
+    minx: float,
+    die_w: float,
+    spacing: float,
+    site: float,
+    out_x: np.ndarray,
+) -> int:
+    """Place ``idxs`` (left→right order) on the site grid, spreading free sites evenly.
+
+    Returns the number of cells that could not fit inside the row (they are
+    pushed against the right edge and will overlap; the caller reports it).
+    """
+    if not idxs:
+        return 0
+    if site <= 0:
+        site = 0.46
+    cap = int(np.floor(die_w / site + 1e-6))
+    w_sites = [width_in_sites(float(widths[i]), site) for i in idxs]
+    gap_sites = int(round(spacing / site)) if spacing > 0 else 0
+    n = len(idxs)
+    used = sum(w_sites) + gap_sites * max(0, n - 1)
+    slack = max(0, cap - used)
+    cursor = 0
+    overflow = 0
+    for k, i in enumerate(idxs):
+        if k > 0:
+            # Distribute ``slack`` whole sites across the n-1 gaps.
+            extra = (slack * k) // max(n - 1, 1) - (slack * (k - 1)) // max(n - 1, 1)
+            cursor += gap_sites + extra
+        pos = cursor
+        if pos + w_sites[k] > cap:
+            pos = max(0, cap - w_sites[k])
+            overflow += 1
+        out_x[i] = minx + pos * site
+        cursor = pos + w_sites[k]
+    return overflow
 
 
 def _net_incidence(design: DesignObject, cells: List[str]):
@@ -438,6 +491,7 @@ def _refine_rows(
     spacing: float,
     rows: int,
     passes: int,
+    site: float = 0.46,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
     """Adjacent swaps inside a row when they cut HPWL. Bounded passes."""
     nets: List[List[int]] = [[] for _ in range(num_nets)]
@@ -452,16 +506,7 @@ def _refine_rows(
         buckets[int(row_of[i])].append(int(i))
 
     def pack(idxs: List[int]) -> None:
-        total = sum(float(widths[i]) for i in idxs) + spacing * max(0, len(idxs) - 1)
-        slack = max(0.0, die_w - total)
-        gap = spacing + (slack / max(len(idxs) - 1, 1) if len(idxs) > 1 else 0.0)
-        cursor = minx
-        maxx = minx + die_w
-        for k, i in enumerate(idxs):
-            w = float(widths[i])
-            place_x = cursor if cursor + w <= maxx + 1e-9 else max(minx, maxx - w)
-            xs[i] = place_x
-            cursor = place_x + w + (gap if k < len(idxs) - 1 else spacing)
+        _pack_row_on_sites(idxs, widths, minx, die_w, spacing, site, xs)
 
     moved = 0
     for _ in range(passes):

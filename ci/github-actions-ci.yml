@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main, review-fixes]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # The PDK cache (liberty, LEF, tech JSON) is downloaded, not committed.
+      # Key it on the fetcher so a TECH_VERSION bump refreshes it.
+      - name: Cache SkyWater PDK data
+        uses: actions/cache@v4
+        with:
+          path: pnr_tool/data
+          key: pdk-${{ hashFiles('pnr_tool/pdk/fetch.py') }}
+
+      - name: Fetch PDK
+        run: python -m pnr_tool fetch-pdk
+
+      - name: Byte-compile
+        run: python -m compileall -q pnr_tool
+
+      - name: Tests (includes the QoR regression gate)
+        run: python -m pytest -q -ra
+
+      - name: QoR report
+        if: always()
+        run: python scripts/qor_baseline.py | tee qor.txt
+
+      - name: Upload QoR report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qor-${{ matrix.python-version }}
+          path: qor.txt

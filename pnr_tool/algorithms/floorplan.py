@@ -25,7 +25,7 @@ def estimate_die_area(design: DesignObject, config: Dict[str, Any]) -> DieArea:
     place_cfg = config.get("placement", {})
     util = float(place_cfg.get("die_utilization", 0.6))
     row_h = float(place_cfg.get("row_height_um", design.tech.get("site_height_um", 2.72)))
-    spacing = float(place_cfg.get("cell_spacing_um", 0.01))
+    spacing = float(place_cfg.get("cell_spacing_um", 0.0))
 
     lib_cells = design.library.get("cells", {})
     total_area = 0.0
@@ -75,6 +75,38 @@ def assign_port_positions(design: DesignObject) -> Dict[str, Tuple[float, float]
     positions: Dict[str, Tuple[float, float]] = {}
     positions.update(_walk_edges(inputs, (minx, miny), (minx, maxy), (maxx, miny)))
     positions.update(_walk_edges(outputs, (maxx, maxy), (maxx, miny), (minx, maxy)))
+
+    # Put each pin on the routing grid of the layer that leaves its edge:
+    # met2 tracks on the bottom/top edges, met3 tracks on the left/right.
+    layers = (design.tech or {}).get("layers") or {}
+
+    def _snap(v: float, layer: str, lo: float, hi: float) -> float:
+        info = layers.get(layer) or {}
+        p = float(info.get("pitch_um") or 0.0)
+        if p <= 0:
+            return v
+        off = float(info.get("offset_um") or p / 2)
+        k = round((v - lo - off) / p)
+        t = lo + off + k * p
+        if t > hi:
+            t -= p
+        if t < lo:
+            t += p
+        return round(t, 4)
+
+    used: set = set()
+    for name, (x, y) in sorted(positions.items()):
+        if abs(x - minx) < 1e-9 or abs(x - maxx) < 1e-9:
+            ny = _snap(y, "met3", miny, maxy)
+            while (x, ny) in used and layers.get("met3"):
+                ny = round(ny + float(layers["met3"].get("pitch_um")), 4)
+            positions[name] = (x, ny)
+        else:
+            nx = _snap(x, "met2", minx, maxx)
+            while (nx, y) in used and layers.get("met2"):
+                nx = round(nx + float(layers["met2"].get("pitch_um")), 4)
+            positions[name] = (nx, y)
+        used.add(positions[name])
 
     for name, (x, y) in positions.items():
         info = design.ports.setdefault(name, {"direction": "inout"})

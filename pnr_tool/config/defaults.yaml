@@ -25,7 +25,7 @@ drc:
   snap_um: 0.5
   geometric_shorts: true
   connectivity_opens: true
-  gcell_shorts: true
+  gcell_shorts: false     # legacy 2 µm-gcell proxy; meaningless once routes are on tracks
   min_width: true
   mfg_grid: true
   pin_enclosure: true
@@ -61,8 +61,11 @@ ir_drop:
 power:
   strap_pitch_um: 20.0
   ring_inset_um: 1.0
-  vdd_layer: met5
-  vss_layer: met4
+  vdd_layer: met5          # VPWR core ring
+  vss_layer: met4          # VGND core ring
+  strap_layout: interleaved  # interleaved (VPWR/VGND pairs on met4 V + met5 H) | legacy
+  vertical_strap_layer: met4
+  horizontal_strap_layer: met5
   follow_pin_layer: met1
   ring_width_um: 1.6
   strap_width_um: 0.8
@@ -89,7 +92,7 @@ placement:
   iterations: 60
   die_utilization: 0.6
   row_height_um: 2.72   # sky130_fd_sc_hd site height ~2.72 um
-  cell_spacing_um: 0.01
+  cell_spacing_um: 0.0   # sky130 HD cells abut; any gap is rounded to whole 0.46 um sites
   seed: 42
   density_bins: 24
   wirelength_weight: 1.0
@@ -101,6 +104,12 @@ placement:
   rect_pull: 0.04       # soft pull toward uniform rectangular slots
   timing_weight: 0.35   # extra pull on nets longer than the median HPWL
   refine_passes: 2      # adjacent in-row swaps that cut HPWL
+  legalizer: spread     # force_directed only: spread (fill rows edge to edge) | abacus
+  eplace:               # default placer (alias eplace): WA wirelength + electrostatic density
+    max_iterations: 400
+    target_overflow: 0.08 # stop once bin overflow is below this
+    target_density: null  # null = utilization + 0.08
+    bins: 0               # 0 = auto (power of two near sqrt(cells))
 
 # Tapcell insertion (no fillers)
 tap:

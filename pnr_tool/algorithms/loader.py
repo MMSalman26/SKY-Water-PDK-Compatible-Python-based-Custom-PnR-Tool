@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional, Type, TypeVar, Union
 
 from pnr_tool.algorithms.base import ClockOptAlgorithm, PlacementAlgorithm, RoutingAlgorithm
 from pnr_tool.algorithms.clock_opt import HTreeClockOpt
+from pnr_tool.algorithms.eplace import ElectrostaticPlacement
 from pnr_tool.algorithms.placement import ForceDirectedPlacement
 from pnr_tool.algorithms.random_place import RandomPlacement
 from pnr_tool.algorithms.routing import GlobalRouter
@@ -16,9 +17,11 @@ T = TypeVar("T")
 AlgoSpec = Union[str, PlacementAlgorithm, ClockOptAlgorithm, RoutingAlgorithm, None]
 
 _PLACEMENT_ALIASES: Dict[str, Type[PlacementAlgorithm]] = {
-    "default": ForceDirectedPlacement,
+    "default": ElectrostaticPlacement,
     "force_directed": ForceDirectedPlacement,
     "random": RandomPlacement,
+    "eplace": ElectrostaticPlacement,
+    "electrostatic": ElectrostaticPlacement,
 }
 _CLOCK_ALIASES: Dict[str, Type[ClockOptAlgorithm]] = {
     "default": HTreeClockOpt,
@@ -113,7 +116,7 @@ def load_placement(spec: AlgoSpec = None) -> tuple[PlacementAlgorithm, str]:
         kind="placement",
         abc=PlacementAlgorithm,
         aliases=_PLACEMENT_ALIASES,
-        default_cls=ForceDirectedPlacement,
+        default_cls=ElectrostaticPlacement,
     )
 
 

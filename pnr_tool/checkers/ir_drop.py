@@ -11,6 +11,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import lsmr, spsolve
 import warnings
 
+from pnr_tool.pdk.tech import layer_rc_per_um
 from pnr_tool.design.object import DesignObject
 
 NodeXY = List[Tuple[float, float]]
@@ -35,6 +36,7 @@ def run_ir_drop(
     config: Dict[str, Any],
     clock_period_ns: float = 10.0,
 ) -> Dict[str, Any]:
+    _C_MEMO[0], _C_MEMO[1] = None, {}
     if design.power_grid and design.power_grid.get("segments"):
         result = _ir_from_power_grid(design, config, clock_period_ns)
         if result is not None:
@@ -146,7 +148,13 @@ def _instance_currents(
             c_f = c_sw_pf * 1e-12
             p_dyn = activity * c_f * (vdd**2) * freq
             p_int = 0.0
-            if use_int:
+            if use_int and isinstance(lib.get("internal_energy_pj"), (int, float)):
+                # Energy per output transition x toggles per second.
+                p_int = activity * float(lib["internal_energy_pj"]) * 1e-12 * freq
+                # Clock pins toggle twice every cycle regardless of data activity.
+                p_int += 2.0 * float(lib.get("clock_energy_pj") or 0.0) * 1e-12 * freq
+                internal_used = True
+            elif use_int:
                 ip_nw = lib.get("internal_power_nw")
                 ip = lib.get("internal_power")
                 if isinstance(ip_nw, (int, float)):
@@ -213,7 +221,42 @@ def _switching_cap_pf(design: DesignObject, inst_name: str, lib: dict) -> float:
             c_out += float(
                 sink_lib.get("pins", {}).get(sink_pin, {}).get("capacitance", 0.002) or 0.002
             )
+        c_out += _routed_wire_cap_pf(design, net)
     return max(c_out, 0.001)
+
+
+def _routed_wire_cap_pf(design: DesignObject, net: str) -> float:
+    """Wire capacitance of the routed net (pF); 0 before routing."""
+    segs = (design.routing or {}).get(net) or ()
+    total_f = 0.0
+    for seg in segs:
+        try:
+            length = abs(float(seg["x2"]) - float(seg["x1"])) + abs(float(seg["y2"]) - float(seg["y1"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        layer = str(seg.get("layer", "met2"))
+        if layer not in (design.tech.get("layers") or {}):
+            layer = "met2"
+        total_f += _c_per_um(design.tech, layer, seg.get("width_um")) * length
+    return total_f * 1e12
+
+
+# (tech, {(layer, width): C F/um}); reset by run_ir_drop so edits to the tech
+# between runs are always picked up.
+_C_MEMO: List[Any] = [None, {}]
+
+
+def _c_per_um(tech: dict, layer: str, width_um: Any) -> float:
+    if _C_MEMO[0] is not tech:
+        _C_MEMO[0], _C_MEMO[1] = tech, {}
+    key = (layer, width_um)
+    try:
+        got = _C_MEMO[1].get(key)
+    except TypeError:
+        return layer_rc_per_um(tech, layer, width_um)[1]
+    if got is None:
+        got = _C_MEMO[1][key] = layer_rc_per_um(tech, layer, width_um)[1]
+    return got
 
 
 def _seg_resistance(
@@ -224,9 +267,16 @@ def _seg_resistance(
     width_ref: float,
     temp_scale: float = 1.0,
 ) -> float:
-    r_per = float(layers.get(layer, {}).get("r_per_um", 0.05))
+    info = layers.get(layer, {}) or {}
     w = max(float(width_um), 1e-6)
-    r = (r_per * max(length_um, 1e-9)) * (width_ref / w)
+    sheet = info.get("sheet_r_ohm_sq")
+    if sheet is not None:
+        # R = Rs * L / W (sheet resistance is the physical quantity).
+        r = float(sheet) * max(length_um, 1e-9) / w
+    else:
+        # Legacy tables: r_per_um quoted at ``width_ref``.
+        r_per = float(info.get("r_per_um", 0.05))
+        r = (r_per * max(length_um, 1e-9)) * (width_ref / w)
     return r * max(float(temp_scale), 1e-12)
 
 
@@ -1700,7 +1750,11 @@ def _ir_synthetic_mesh(
     g_via = 1.0 / max(via_r, 1e-9)
     temp_scale = _r_temp_scale(config)
     for il, layer in enumerate(layers):
-        r_per = float(design.tech.get("layers", {}).get(layer, {}).get("r_per_um", 0.1))
+        linfo = design.tech.get("layers", {}).get(layer, {}) or {}
+        if linfo.get("sheet_r_ohm_sq") is not None:
+            r_per = layer_rc_per_um(design.tech, layer)[0]
+        else:
+            r_per = float(linfo.get("r_per_um", 0.1))
         g_seg = 1.0 / max(r_per * pitch * temp_scale, 1e-12)
         offset = il * per_layer
         right = base[grid_x < nx - 1] + offset

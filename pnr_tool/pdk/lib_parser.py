@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
+
 import json
 import re
 from pathlib import Path
@@ -145,6 +147,12 @@ def _parse_cell(cell_name: str, data: dict) -> Dict[str, Any]:
         "is_sequential": _is_seq(cell_name, data),
         "pins": pins,
     }
+    energy = _internal_energy_pj(data)
+    if energy is not None:
+        cell["internal_energy_pj"] = energy
+    clk_energy = _internal_energy_pj(data, clock_pins=True)
+    if clk_energy is not None:
+        cell["clock_energy_pj"] = clk_energy
     ip = data.get("internal_power")
     if isinstance(ip, (int, float)):
         cell["internal_power"] = float(ip)
@@ -161,8 +169,92 @@ def parse_lib_json_dir(root: Path, corner_substr: str = "ff_100C_1v95") -> Dict[
     return cells
 
 
+# id(table) -> (table, index_1, index_2, values) as plain Python floats.
+# STA calls this ~10^5-10^6 times on a few thousand distinct tables; converting
+# the lists to numpy arrays on every call dominated its runtime. The table is
+# kept in the entry so a recycled id() is detected.
+_NLDM_CACHE: Dict[int, tuple] = {}
+
+
+def _nldm_arrays(table: dict) -> tuple:
+    ent = _NLDM_CACHE.get(id(table))
+    if ent is not None and ent[0] is table:
+        return ent
+    i1 = [float(v) for v in np.asarray(table["index_1"], dtype=float).ravel()]
+    i2 = [float(v) for v in np.asarray(table["index_2"], dtype=float).ravel()]
+    arr = np.asarray(table["values"], dtype=float)
+    vals = arr.tolist() if arr.size else []
+    ent = (table, i1, i2, vals, arr.size, arr.shape)
+    if len(_NLDM_CACHE) > 200_000:
+        _NLDM_CACHE.clear()
+    _NLDM_CACHE[id(table)] = ent
+    return ent
+
+
 def interpolate_nldm(table: dict, slew: float, load: float) -> float:
-    """2D bilinear interpolation on NLDM table; clamp to edges."""
+    """2D bilinear interpolation on NLDM table; clamp to edges.
+
+    Pure-Python scalar arithmetic in the same order as the original numpy
+    version, so results are bit-identical.
+    """
+    if not table or not table.get("values"):
+        return 0.0
+    _t, i1, i2, vals, size, shape = _nldm_arrays(table)
+    if size == 0:
+        return 0.0
+    n1, n2 = len(i1), len(i2)
+    slew = float(slew)
+    load = float(load)
+    if slew != slew or load != load:  # NaN: keep numpy's exact semantics
+        return _interpolate_nldm_np(table, slew, load)
+    lo, hi = i1[0], i1[-1]
+    slew = hi if slew > hi else (lo if slew < lo else slew)
+    if lo > hi:
+        slew = hi
+    lo, hi = i2[0], i2[-1]
+    load = hi if load > hi else (lo if load < lo else load)
+    if lo > hi:
+        load = hi
+    r = bisect_left(i1, slew) - 1
+    c = bisect_left(i2, load) - 1
+    if n1 > 1:
+        r = 0 if r < 0 else (n1 - 2 if r > n1 - 2 else r)
+    else:
+        r = 0
+    if n2 > 1:
+        c = 0 if c < 0 else (n2 - 2 if c > n2 - 2 else c)
+    else:
+        c = 0
+    if n1 == 1 and n2 == 1:
+        return float(vals[0][0])
+    if n1 == 1:
+        c1 = min(c + 1, n2 - 1)
+        y0, y1 = i2[c], i2[c1]
+        v0, v1 = vals[0][c], vals[0][min(c + 1, shape[1] - 1)]
+        t = 0.0 if y1 == y0 else (load - y0) / (y1 - y0)
+        return float(v0 + t * (v1 - v0))
+    if n2 == 1:
+        x0, x1 = i1[r], i1[min(r + 1, n1 - 1)]
+        v0, v1 = vals[r][0], vals[min(r + 1, shape[0] - 1)][0]
+        t = 0.0 if x1 == x0 else (slew - x0) / (x1 - x0)
+        return float(v0 + t * (v1 - v0))
+    x0, x1 = i1[r], i1[r + 1]
+    y0, y1 = i2[c], i2[c + 1]
+    row0, row1 = vals[r], vals[r + 1]
+    q11, q12 = row0[c], row0[c + 1]
+    q21, q22 = row1[c], row1[c + 1]
+    tx = 0.0 if x1 == x0 else (slew - x0) / (x1 - x0)
+    ty = 0.0 if y1 == y0 else (load - y0) / (y1 - y0)
+    return float(
+        q11 * (1 - tx) * (1 - ty)
+        + q21 * tx * (1 - ty)
+        + q12 * (1 - tx) * ty
+        + q22 * tx * ty
+    )
+
+
+def _interpolate_nldm_np(table: dict, slew: float, load: float) -> float:
+    """Original numpy implementation (reference / NaN inputs)."""
     if not table or not table.get("values"):
         return 0.0
     i1 = np.asarray(table["index_1"], dtype=float)
@@ -291,3 +383,72 @@ def related_pins_for_output(cell: dict, out_pin: str) -> List[str]:
         if rp and rp not in related:
             related.append(str(rp))
     return related
+
+
+# Nominal operating point used to collapse internal-power tables to one number.
+_NOMINAL_SLEW_NS = 0.1
+_NOMINAL_LOAD_PF = 0.005
+
+
+def _table_point(table: Any, x: float, y: float) -> Optional[float]:
+    """Value of a 1-D/2-D liberty table at the index entries nearest (x, y)."""
+    if not isinstance(table, dict):
+        return None
+    vals = table.get("values")
+    if vals is None:
+        return None
+    try:
+        i1 = [float(v) for v in (table.get("index_1") or [])]
+        i2 = [float(v) for v in (table.get("index_2") or [])]
+    except (TypeError, ValueError):
+        return None
+
+    def nearest(idx: List[float], v: float) -> int:
+        return min(range(len(idx)), key=lambda k: abs(idx[k] - v)) if idx else 0
+
+    try:
+        if isinstance(vals, (int, float)):
+            return float(vals)
+        if vals and isinstance(vals[0], (list, tuple)):
+            return float(vals[nearest(i1, x)][nearest(i2, y)])
+        return float(vals[nearest(i1, x)])
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _internal_energy_pj(data: dict, clock_pins: bool = False) -> Optional[float]:
+    """Internal energy per output transition (pJ), averaged over arcs and rise/fall.
+
+    Liberty ``internal_power`` groups on output pins hold energy tables indexed
+    by input slew and output load. The value at a nominal slew/load, averaged
+    over related pins and rise/fall, is what a static current model needs.
+    """
+    samples: List[float] = []
+    for key, val in data.items():
+        if _pin_name(key) is None or not isinstance(val, dict):
+            continue
+        is_clk = val.get("clock") is True or str(val.get("clock", "")).lower() == "true"
+        if clock_pins:
+            if not is_clk:
+                continue
+        elif str(val.get("direction", "")).lower() != "output":
+            continue
+        groups = val.get("internal_power")
+        if isinstance(groups, dict):
+            groups = [groups]
+        if not isinstance(groups, list):
+            continue
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            per_arc = []
+            for k, tbl in grp.items():
+                if k.startswith("rise_power") or k.startswith("fall_power"):
+                    v = _table_point(tbl, _NOMINAL_SLEW_NS, _NOMINAL_LOAD_PF)
+                    if v is not None:
+                        per_arc.append(v)
+            if per_arc:
+                samples.append(sum(per_arc) / len(per_arc))
+    if not samples:
+        return None
+    return max(0.0, sum(samples) / len(samples))

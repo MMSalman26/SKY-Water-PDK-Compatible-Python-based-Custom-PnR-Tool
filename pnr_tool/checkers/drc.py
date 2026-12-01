@@ -6,6 +6,8 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+import numpy as np
+
 from pnr_tool.design.object import DesignObject
 from pnr_tool.spatial import create_spatial_index
 from pnr_tool.spatial.index import boxes_overlap
@@ -57,15 +59,23 @@ def _enclosure(tech: dict, layer: str) -> float:
     return float(info.get("enclosure_um") or tech.get("enclosure_um") or 0.055)
 
 
-def inflate_segment(seg: dict, width_um: float) -> BBox:
-    """AABB of a centerline segment inflated to ``width_um`` (tiny slab if width=0)."""
+def inflate_segment(seg: dict, width_um: float, extend: bool = False) -> BBox:
+    """AABB of a centerline segment inflated to ``width_um`` (tiny slab if width=0).
+
+    ``extend`` adds the standard DEF wire extension of half a width past each
+    end, which is how routed wires are actually drawn (and what makes a wire
+    end cover the via it lands on).
+    """
     x1, y1 = float(seg["x1"]), float(seg["y1"])
     x2, y2 = float(seg["x2"]), float(seg["y2"])
     hw = max(float(width_um) * 0.5, 1e-6)
-    if abs(y1 - y2) < 1e-9:
-        return (min(x1, x2), y1 - hw, max(x1, x2), y1 + hw)
-    if abs(x1 - x2) < 1e-9:
-        return (x1 - hw, min(y1, y2), x1 + hw, max(y1, y2))
+    ext = hw if extend else 0.0
+    if abs(y1 - y2) < 1e-9 and abs(x1 - x2) >= 1e-9:
+        return (min(x1, x2) - ext, y1 - hw, max(x1, x2) + ext, y1 + hw)
+    if abs(x1 - x2) < 1e-9 and abs(y1 - y2) >= 1e-9:
+        return (x1 - hw, min(y1, y2) - ext, x1 + hw, max(y1, y2) + ext)
+    if abs(x1 - x2) < 1e-9 and abs(y1 - y2) < 1e-9 and not extend:
+        return (x1, y1 - hw, x1, y1 + hw)
     return (min(x1, x2) - hw, min(y1, y2) - hw, max(x1, x2) + hw, max(y1, y2) + hw)
 
 
@@ -107,6 +117,27 @@ def _sweep_pairs(rects: Sequence[MetalRect], expand: float) -> Iterable[Tuple[in
             yield i, j
 
 
+def _native_pairs(rects: Sequence[MetalRect], expand: float):
+    """(I, J, gap) numpy arrays from the C++ sweep, or None without it.
+
+    Same pair set as :func:`_sweep_pairs` (rtree closed-box semantics), sorted
+    by (i, j); ``gap`` is :func:`edge_gap` of the two bboxes, bit-identical.
+    """
+    mod = _native_mod()
+    if mod is None or len(rects) < 2:
+        return None
+    import numpy as np
+
+    boxes = np.array([r.bbox for r in rects], dtype=float).reshape(-1, 4)
+    return mod.box_pairs(boxes, float(expand))
+
+
+def _native_mod():
+    from pnr_tool.native import native
+
+    return native()
+
+
 def collect_drc_geometry(
     design: DesignObject, config: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
@@ -114,11 +145,17 @@ def collect_drc_geometry(
     config = config or {}
     tech = design.tech or {}
     wires: List[MetalRect] = []
+    lw_cache: Dict[str, float] = {}
     for net, segs in design.routing.items():
         for seg in segs:
             layer = str(seg.get("layer", "met2"))
-            w = _layer_width(tech, layer, seg)
-            bbox = inflate_segment(seg, w)
+            if seg.get("width_um"):
+                w = float(seg["width_um"])
+            else:
+                w = lw_cache.get(layer)
+                if w is None:
+                    w = lw_cache[layer] = _layer_width(tech, layer)
+            bbox = inflate_segment(seg, w, extend=True)
             horiz = abs(float(seg["y1"]) - float(seg["y2"])) < 1e-9
             vert = abs(float(seg["x1"]) - float(seg["x2"])) < 1e-9
             wires.append(
@@ -143,13 +180,25 @@ def collect_drc_geometry(
         )
 
     vias = _infer_vias(design, tech)
+    # every cut carries its own landing pads (as LEF via definitions do)
+    wires.extend(_via_pads(vias, tech))
     obs = _instance_obs_rects(design)
     return {"wires": wires, "vias": vias, "obs": obs}
 
 
+ROUTING_STACK = ("li1", "met1", "met2", "met3", "met4", "met5")
+
+
 def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
+    """Cuts wherever a net's segment ends meet on different layers.
+
+    A jump over several layers becomes a stack of adjacent-layer cuts
+    (li1->met1->met2 ...), never a single cut between non-adjacent layers.
+    """
     vias: List[MetalRect] = []
     default_sz = float(tech.get("via_size_um") or 0.15)
+    order = {name: i for i, name in enumerate(ROUTING_STACK)}
+    sz_cache: Dict[Tuple[str, str], Tuple[float, float]] = {}
     for net, segs in design.routing.items():
         layers_at: Dict[Point, Set[str]] = defaultdict(set)
         for seg in segs:
@@ -159,24 +208,67 @@ def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
         for (x, y), layers in layers_at.items():
             if len(layers) < 2:
                 continue
-            ordered = sorted(layers)
-            for i, la in enumerate(ordered):
-                for lb in ordered[i + 1 :]:
+            known = sorted((l for l in layers if l in order), key=order.__getitem__)
+            pairs: List[Tuple[str, str]] = []
+            if len(known) >= 2:
+                lo, hi = order[known[0]], order[known[-1]]
+                pairs = [(ROUTING_STACK[i], ROUTING_STACK[i + 1]) for i in range(lo, hi)]
+            unknown = sorted(l for l in layers if l not in order)
+            for i, la in enumerate(unknown):
+                for lb in unknown[i + 1 :] + known[:1]:
+                    pairs.append((la, lb))
+            for la, lb in pairs:
+                got = sz_cache.get((la, lb))
+                if got is None:
                     sz = min(_via_size(tech, la), _via_size(tech, lb), default_sz)
                     w_lim = min(_layer_width(tech, la) or sz, _layer_width(tech, lb) or sz)
                     if w_lim > 0:
                         sz = min(sz, w_lim)
-                    hw = max(sz * 0.5, 1e-6)
-                    vias.append(
-                        MetalRect(
-                            net=net,
-                            layer=f"via_{la}_{lb}",
-                            bbox=(x - hw, y - hw, x + hw, y + hw),
-                            width_um=sz,
-                            kind="via",
-                        )
+                    got = sz_cache[(la, lb)] = (sz, max(sz * 0.5, 1e-6))
+                sz, hw = got
+                vias.append(
+                    MetalRect(
+                        net=net,
+                        layer=f"via_{la}_{lb}",
+                        bbox=(x - hw, y - hw, x + hw, y + hw),
+                        width_um=sz,
+                        kind="via",
                     )
+                )
     return vias
+
+
+def _via_pads(vias: List[MetalRect], tech: dict) -> List[MetalRect]:
+    """Landing pad on both metals of every cut: cut grown by that layer's enclosure
+    (never narrower than the layer's minimum width).
+
+    Pads are real metal, so they take part in short/spacing checks and they
+    supply the enclosure the via check asks for. One pad per (net, layer,
+    location) even where a stack shares a layer between two cuts.
+    """
+    pads: Dict[Tuple[str, str, BBox], MetalRect] = {}
+    lay_cache: Dict[str, Tuple[float, float]] = {}
+    split_cache: Dict[str, List[str]] = {}
+    for v in vias:
+        parts = split_cache.get(v.layer)
+        if parts is None:
+            parts = split_cache[v.layer] = v.layer.split("_")
+        if len(parts) < 3:
+            continue
+        for layer in parts[1:3]:
+            b = v.bbox
+            ew = lay_cache.get(layer)
+            if ew is None:
+                ew = lay_cache[layer] = (_enclosure(tech, layer), _layer_width(tech, layer) * 0.5)
+            half = max((b[2] - b[0]) * 0.5 + ew[0], ew[1])
+            cx, cy = (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
+            bb = (cx - half, cy - half, cx + half, cy + half)
+            key = (v.net, layer, tuple(round(c, 6) for c in bb))
+            if key not in pads:
+                pads[key] = MetalRect(
+                    net=v.net, layer=layer, bbox=bb, width_um=bb[2] - bb[0], kind="via_pad"
+                )
+    return list(pads.values())
 
 
 def _orient_rect(x1: float, y1: float, x2: float, y2: float, w: float, h: float, ori: str) -> BBox:
@@ -184,8 +276,10 @@ def _orient_rect(x1: float, y1: float, x2: float, y2: float, w: float, h: float,
     pts = [(x1, y1), (x2, y2)]
 
     def xf(x: float, y: float) -> Tuple[float, float]:
-        if ori in ("S", "FS"):
+        if ori == "S":  # rotate 180
             x, y = w - x, h - y
+        elif ori == "FS":  # mirror about the X axis (flipped row)
+            y = h - y
         elif ori == "FN":
             x = w - x
         elif ori in ("W", "E", "FW", "FE"):
@@ -226,7 +320,13 @@ def _instance_obs_rects(design: DesignObject) -> List[MetalRect]:
     return out
 
 
-def run_drc(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
+def run_drc(
+    design: DesignObject,
+    config: Dict[str, Any],
+    geometry_out: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run all checks. If ``geometry_out`` is a dict it receives the collected
+    geometry (wires/vias/obs) so callers such as ``write_cif`` can reuse it."""
     drc_cfg = config.get("drc", {}) or {}
     pitch = float(config.get("routing", {}).get("grid_pitch_um", 2.0))
     snap = float(drc_cfg.get("snap_um", 0.5))
@@ -260,26 +360,38 @@ def run_drc(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
             h = float(lib.get("height", 2.72))
         bbox = (float(inst["x"]), float(inst["y"]), float(inst["x"]) + w, float(inst["y"]) + h)
         boxes[i] = (name, bbox)
-        index.insert(i, bbox)
 
-    for i, (name, bbox) in boxes.items():
-        for j in index.intersection(bbox):
-            if j <= i:
-                continue
-            other_name, other_bbox = boxes[j]
-            if boxes_overlap(bbox, other_bbox):
-                violations.append(
-                    _hit(
-                        "overlap",
-                        "place.overlap",
-                        a=name,
-                        b=other_name,
-                        bbox_a=bbox,
-                        bbox_b=other_bbox,
-                    )
+    mod = _native_mod()
+    if mod is not None and len(boxes) >= 2:
+        import numpy as np
+
+        arr = np.array([b for _n, b in boxes.values()], dtype=float).reshape(-1, 4)
+        I, J, _G = mod.box_pairs(arr, 0.0)
+        place_pairs = zip(I.tolist(), J.tolist())
+    else:
+        for i, (_name, bbox) in boxes.items():
+            index.insert(i, bbox)
+        place_pairs = (
+            (i, j) for i, (_n, bbox) in boxes.items() for j in index.intersection(bbox) if j > i
+        )
+    for i, j in place_pairs:
+        name, bbox = boxes[i]
+        other_name, other_bbox = boxes[j]
+        if boxes_overlap(bbox, other_bbox):
+            violations.append(
+                _hit(
+                    "overlap",
+                    "place.overlap",
+                    a=name,
+                    b=other_name,
+                    bbox_a=bbox,
+                    bbox_b=other_bbox,
                 )
+            )
 
     geom = collect_drc_geometry(design, config)
+    if geometry_out is not None:
+        geometry_out.update(geom)
     wires: List[MetalRect] = geom["wires"]
     vias: List[MetalRect] = geom["vias"]
     obs: List[MetalRect] = geom["obs"]
@@ -448,9 +560,13 @@ def _rect_short_spacing(
 ) -> List[dict]:
     out: List[dict] = []
     expand = max(min_sp, 0.0)
-    for i, j in _sweep_pairs(rects, expand):
+    nat = _native_pairs(rects, expand)
+    if nat is not None:
+        pairs = _classify_native(rects, nat, min_sp, same_net_scale)
+    else:
+        pairs = ((i, j, edge_gap(rects[i].bbox, rects[j].bbox)) for i, j in _sweep_pairs(rects, expand))
+    for i, j, gap in pairs:
         a, b = rects[i], rects[j]
-        gap = edge_gap(a.bbox, b.bbox)
         same = a.net == b.net
         if gap <= 1e-12:
             if same:
@@ -492,6 +608,24 @@ def _rect_short_spacing(
     return out
 
 
+def _classify_native(rects, nat, min_sp: float, same_net_scale: float):
+    """Keep only pairs that are shorts or spacing hits (vectorised; the same
+    float expressions as the scalar loop, so the same pairs survive)."""
+    import numpy as np
+
+    I, J, G = nat
+    if len(I) == 0:
+        return []
+    ids: Dict[str, int] = {}
+    net_id = np.fromiter((ids.setdefault(r.net, len(ids)) for r in rects), dtype=np.int64, count=len(rects))
+    same = net_id[I] == net_id[J]
+    req = np.where(same, min_sp * same_net_scale, min_sp)
+    short = (G <= 1e-12) & ~same
+    spacing = (G > 1e-12) & (G + 1e-12 < req)
+    keep = np.nonzero(short | spacing)[0]
+    return zip(I[keep].tolist(), J[keep].tolist(), G[keep].tolist())
+
+
 def _obs_checks(
     obs: List[MetalRect],
     wires: List[MetalRect],
@@ -502,7 +636,11 @@ def _obs_checks(
     for o in obs:
         obs_by[o.layer].append(o)
     for layer, orects in obs_by.items():
-        for i, j in _sweep_pairs(orects, 0.0):
+        nat = _native_pairs(orects, 0.0)
+        obs_pairs = (
+            zip(nat[0].tolist(), nat[1].tolist()) if nat is not None else _sweep_pairs(orects, 0.0)
+        )
+        for i, j in obs_pairs:
             a, b = orects[i], orects[j]
             if a.net == b.net:
                 continue
@@ -521,24 +659,32 @@ def _obs_checks(
         wlayer = [w for w in wires if w.layer == layer]
         if not wlayer or not orects:
             continue
-        idx = create_spatial_index()
-        for i, o in enumerate(orects):
-            idx.insert(i, o.bbox)
-        for w in wlayer:
-            for i in idx.intersection(w.bbox):
-                o = orects[i]
-                if overlap_fn(w.bbox, o.bbox):
-                    out.append(
-                        _hit(
-                            "obs_short",
-                            f"{layer}.obs.short",
-                            net_a=w.net,
-                            net_b=o.net,
-                            layer=layer,
-                            bbox_a=w.bbox,
-                            bbox_b=o.bbox,
-                        )
+        mod = _native_mod()
+        if mod is not None:
+            wa = np.array([w.bbox for w in wlayer], dtype=float).reshape(-1, 4)
+            oa = np.array([o.bbox for o in orects], dtype=float).reshape(-1, 4)
+            WI, OI = mod.box_cross_pairs(wa, oa)
+            cross = zip(WI.tolist(), OI.tolist())
+        else:
+            idx = create_spatial_index()
+            for i, o in enumerate(orects):
+                idx.insert(i, o.bbox)
+            cross = ((k, i) for k, w in enumerate(wlayer) for i in idx.intersection(w.bbox))
+        for k, i in cross:
+            w = wlayer[k]
+            o = orects[i]
+            if overlap_fn(w.bbox, o.bbox):
+                out.append(
+                    _hit(
+                        "obs_short",
+                        f"{layer}.obs.short",
+                        net_a=w.net,
+                        net_b=o.net,
+                        layer=layer,
+                        bbox_a=w.bbox,
+                        bbox_b=o.bbox,
                     )
+                )
     return out
 
 
@@ -557,11 +703,21 @@ def _via_checks(
         parts = cut.split("_")
         if len(parts) >= 3:
             min_sp = min(_layer_spacing(tech, parts[1], pitch), min_sp + 0.05)
-        for i, j in _sweep_pairs(rects, min_sp):
+        nat = _native_pairs(rects, min_sp)
+        if nat is not None:
+            import numpy as np
+
+            I, J, G = nat
+            keep = np.nonzero(G < min_sp - 1e-12)[0]
+            cand = zip(I[keep].tolist(), J[keep].tolist(), G[keep].tolist())
+        else:
+            cand = ((i, j, None) for i, j in _sweep_pairs(rects, min_sp))
+        for i, j, gap in cand:
             a, b = rects[i], rects[j]
             if a.net == b.net:
                 continue
-            gap = edge_gap(a.bbox, b.bbox)
+            if gap is None:
+                gap = edge_gap(a.bbox, b.bbox)
             if gap < min_sp - 1e-12:
                 typ = "short" if gap <= 1e-12 else "via"
                 out.append(
@@ -576,14 +732,20 @@ def _via_checks(
                     )
                 )
 
-    wires_by: Dict[str, List[MetalRect]] = defaultdict(list)
+    # Index metal by (layer, net): the enclosure test only ever looks at the
+    # via's own net, so scanning every wire on the layer was O(vias x wires).
+    wires_by: Dict[Tuple[str, str], List[MetalRect]] = defaultdict(list)
     for w in wires:
-        wires_by[w.layer].append(w)
+        wires_by[(w.layer, w.net)].append(w)
+    enc_cache: Dict[str, float] = {}
+    _empty: List[MetalRect] = []
     for v in vias:
         parts = v.layer.split("_")
         adj = parts[1:] if len(parts) >= 3 else []
         for layer in adj:
-            enc = _enclosure(tech, layer)
+            enc = enc_cache.get(layer)
+            if enc is None:
+                enc = enc_cache[layer] = _enclosure(tech, layer)
             need = (
                 v.bbox[0] - enc,
                 v.bbox[1] - enc,
@@ -591,9 +753,8 @@ def _via_checks(
                 v.bbox[3] + enc,
             )
             covered = False
-            for w in wires_by.get(layer, []):
-                if w.net != v.net:
-                    continue
+            same_net = wires_by.get((layer, v.net), _empty)
+            for w in same_net:
                 b = w.bbox
                 if (
                     b[0] <= need[0] + 1e-9
@@ -605,9 +766,7 @@ def _via_checks(
                     break
             if not covered:
                 flush = False
-                for w in wires_by.get(layer, []):
-                    if w.net != v.net:
-                        continue
+                for w in same_net:
                     if boxes_overlap(w.bbox, v.bbox):
                         flush = True
                         break
@@ -818,6 +977,48 @@ def _point_on_seg(px: float, py: float, seg: dict, tol: float) -> bool:
     )
 
 
+# segs x endpoints above which the connectivity scan is vectorised
+_VEC_MIN_WORK = 256
+
+
+def _seg_arrays(segs: List[dict]) -> Tuple[Any, ...]:
+    """x1, y1, x2, y2 plus the per-segment min/max used by _point_on_seg."""
+    x1 = np.fromiter((float(s["x1"]) for s in segs), dtype=float, count=len(segs))
+    y1 = np.fromiter((float(s["y1"]) for s in segs), dtype=float, count=len(segs))
+    x2 = np.fromiter((float(s["x2"]) for s in segs), dtype=float, count=len(segs))
+    y2 = np.fromiter((float(s["y2"]) for s in segs), dtype=float, count=len(segs))
+    return (
+        x1, y1, x2, y2,
+        np.minimum(x1, x2), np.maximum(x1, x2), np.minimum(y1, y2), np.maximum(y1, y2),
+        np.abs(y1 - y2), np.abs(x1 - x2),
+    )
+
+
+def _points_on_seg_mask(px, py, arr, k: int, tol: float):
+    """Vector form of ``_point_on_seg(px[i], py[i], segs[k], tol)``."""
+    x1, y1, _x2, _y2, xmin, xmax, ymin, ymax, ady, adx = arr
+    xlo, xhi = xmin[k] - tol, xmax[k] + tol
+    ylo, yhi = ymin[k] - tol, ymax[k] + tol
+    if ady[k] <= tol:
+        return (np.abs(py - y1[k]) <= tol) & (xlo <= px) & (px <= xhi)
+    if adx[k] <= tol:
+        return (np.abs(px - x1[k]) <= tol) & (ylo <= py) & (py <= yhi)
+    return (xlo <= px) & (px <= xhi) & (ylo <= py) & (py <= yhi)
+
+
+def _first_seg_hit(px: float, py: float, arr, tol: float) -> int:
+    """Index of the first segment ``_point_on_seg`` accepts, or -1."""
+    x1, y1, _x2, _y2, xmin, xmax, ymin, ymax, ady, adx = arr
+    inx = ((xmin - tol) <= px) & (px <= (xmax + tol))
+    iny = ((ymin - tol) <= py) & (py <= (ymax + tol))
+    horiz = ady <= tol
+    vert = ~horiz & (adx <= tol)
+    other = ~horiz & ~vert
+    m = (horiz & (np.abs(py - y1) <= tol) & inx) | (vert & (np.abs(px - x1) <= tol) & iny) | (other & inx & iny)
+    idx = np.flatnonzero(m)
+    return int(idx[0]) if idx.size else -1
+
+
 def _connectivity_opens(
     design: DesignObject, snap: float, config: Dict[str, Any]
 ) -> List[dict]:
@@ -853,15 +1054,32 @@ def _connectivity_opens(
 
         # T-junctions: extra endpoints that lie on another segment
         uniq_eps = list(dict.fromkeys(endpoints))
-        for seg in segs:
-            a = _snap_pt(float(seg["x1"]), float(seg["y1"]), snap)
-            b = _snap_pt(float(seg["x2"]), float(seg["y2"]), snap)
-            for p in uniq_eps:
-                if p in (a, b):
-                    continue
-                if _point_on_seg(p[0], p[1], seg, tol):
+        big = len(segs) * len(uniq_eps) > _VEC_MIN_WORK
+        seg_arr = _seg_arrays(segs) if big else None
+        if big:
+            # same tests, same link() order as the scalar loop below, but the
+            # point-on-segment scan is vectorised over all endpoints
+            ex = np.fromiter((p[0] for p in uniq_eps), dtype=float, count=len(uniq_eps))
+            ey = np.fromiter((p[1] for p in uniq_eps), dtype=float, count=len(uniq_eps))
+            for k, seg in enumerate(segs):
+                a = endpoints[2 * k]
+                b = endpoints[2 * k + 1]
+                for idx in np.nonzero(_points_on_seg_mask(ex, ey, seg_arr, k, tol))[0].tolist():
+                    p = uniq_eps[idx]
+                    if p in (a, b):
+                        continue
                     link(a, p)
                     link(p, b)
+        else:
+            for seg in segs:
+                a = _snap_pt(float(seg["x1"]), float(seg["y1"]), snap)
+                b = _snap_pt(float(seg["x2"]), float(seg["y2"]), snap)
+                for p in uniq_eps:
+                    if p in (a, b):
+                        continue
+                    if _point_on_seg(p[0], p[1], seg, tol):
+                        link(a, p)
+                        link(p, b)
 
         pin_nodes: Dict[Tuple[str, str], Point] = {}
         for inst, pin in pins:
@@ -872,14 +1090,21 @@ def _connectivity_opens(
             pin_nodes[(inst, pin)] = p
             nodes.add(p)
             on_wire = False
-            for seg in segs:
-                if _point_on_seg(p[0], p[1], seg, max(2.0 * snap, 1.0)):
-                    sa = _snap_pt(float(seg["x1"]), float(seg["y1"]), snap)
-                    sb = _snap_pt(float(seg["x2"]), float(seg["y2"]), snap)
-                    link(p, sa)
-                    link(p, sb)
+            if seg_arr is not None:
+                hit = _first_seg_hit(p[0], p[1], seg_arr, max(2.0 * snap, 1.0))
+                if hit >= 0:
+                    link(p, endpoints[2 * hit])
+                    link(p, endpoints[2 * hit + 1])
                     on_wire = True
-                    break
+            else:
+                for seg in segs:
+                    if _point_on_seg(p[0], p[1], seg, max(2.0 * snap, 1.0)):
+                        sa = _snap_pt(float(seg["x1"]), float(seg["y1"]), snap)
+                        sb = _snap_pt(float(seg["x2"]), float(seg["y2"]), snap)
+                        link(p, sa)
+                        link(p, sb)
+                        on_wire = True
+                        break
             if on_wire:
                 continue
             best = None
