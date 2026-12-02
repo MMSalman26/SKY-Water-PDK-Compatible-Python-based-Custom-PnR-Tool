@@ -41,7 +41,14 @@ def _ext_modules():
             cxx_std=17,
             extra_compile_args=args,
             optional=True,
-        )
+        ),
+        Pybind11Extension(
+            "pnr_tool._pnr_droute",
+            ["pnr_tool/native/_droute.cpp"],
+            cxx_std=17,
+            extra_compile_args=args,
+            optional=True,
+        ),
     ]
 
 

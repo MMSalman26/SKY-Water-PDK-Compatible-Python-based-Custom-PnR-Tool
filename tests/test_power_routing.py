@@ -34,6 +34,7 @@ def test_golden_seq_power_ir_and_stubs(tmp_path):
         out_dir=tmp_path / "gs",
         fetch_if_missing=True,
         layout_images=False,
+        routing_algo="global",  # pin-access stubs belong to the global router
     )
     design = result["design"]
     assert design.power_grid and design.power_grid.get("segments")

@@ -110,9 +110,18 @@ def ensure_cells(library: dict, cell_names: Iterable[str], tech: dict | None = N
     site_w = float(tech.get("site_width_um", 0.46))
     cells = library.setdefault("cells", {})
     corners = library.setdefault("corners", {})
-    for name in cell_names:
-        if name in cells:
-            continue
+    missing = sorted({n for n in cell_names if n not in cells})
+    if missing:
+        import sys
+
+        print(
+            f"WARNING: {len(missing)} cell type(s) not found in the PDK cache "
+            f"(e.g. {', '.join(missing[:5])}); using stubs with no pin geometry, "
+            "so placement, routing, DRC and STA results are not meaningful. "
+            "Check that the sky130_fd_sc_hd LEF/liberty files were fetched (pnr_tool fetch-pdk).",
+            file=sys.stderr,
+        )
+    for name in missing:
         drive = 1
         parts = name.rsplit("_", 1)
         if len(parts) == 2 and parts[1].isdigit():

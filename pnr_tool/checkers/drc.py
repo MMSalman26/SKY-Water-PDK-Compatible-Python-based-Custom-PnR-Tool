@@ -168,8 +168,9 @@ def collect_drc_geometry(
                     horizontal=True if horiz else (False if vert else None),
                 )
             )
+    include_rails = bool((config.get("drc") or {}).get("follow_pin_rails", True))
     for pseg in (design.power_grid or {}).get("segments", []) or []:
-        if pseg.get("role") == "follow_pin":
+        if pseg.get("role") == "follow_pin" and not include_rails:
             continue
         net = str(pseg.get("net", "VPWR"))
         layer = str(pseg.get("layer", "met4"))
@@ -183,10 +184,12 @@ def collect_drc_geometry(
     # every cut carries its own landing pads (as LEF via definitions do)
     wires.extend(_via_pads(vias, tech))
     obs = _instance_obs_rects(design)
-    return {"wires": wires, "vias": vias, "obs": obs}
+    pins = _instance_pin_rects(design) if bool((config.get("drc") or {}).get("pin_shorts", True)) else []
+    return {"wires": wires, "vias": vias, "obs": obs, "pins": pins}
 
 
 ROUTING_STACK = ("li1", "met1", "met2", "met3", "met4", "met5")
+_EXPLICIT_STACK_ROLES = frozenset({"detail", "via", "access", "port"})
 
 
 def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
@@ -200,6 +203,11 @@ def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
     order = {name: i for i, name in enumerate(ROUTING_STACK)}
     sz_cache: Dict[Tuple[str, str], Tuple[float, float]] = {}
     for net, segs in design.routing.items():
+        # The detailed router draws every layer a via stack passes through
+        # (zero-length pieces where no wire runs), so its cuts are exactly the
+        # adjacent layer pairs present at a point. Older global-only routes
+        # leave stacks implicit, so their gaps are filled.
+        explicit = any(seg.get("role") in _EXPLICIT_STACK_ROLES for seg in segs)
         layers_at: Dict[Point, Set[str]] = defaultdict(set)
         for seg in segs:
             layer = str(seg.get("layer", "met2"))
@@ -210,7 +218,9 @@ def _infer_vias(design: DesignObject, tech: dict) -> List[MetalRect]:
                 continue
             known = sorted((l for l in layers if l in order), key=order.__getitem__)
             pairs: List[Tuple[str, str]] = []
-            if len(known) >= 2:
+            if len(known) >= 2 and explicit:
+                pairs = [(a, b) for a, b in zip(known, known[1:]) if order[b] == order[a] + 1]
+            elif len(known) >= 2:
                 lo, hi = order[known[0]], order[known[-1]]
                 pairs = [(ROUTING_STACK[i], ROUTING_STACK[i + 1]) for i in range(lo, hi)]
             unknown = sorted(l for l in layers if l not in order)
@@ -317,6 +327,89 @@ def _instance_obs_rects(design: DesignObject) -> List[MetalRect]:
                     kind="obs",
                 )
             )
+    return out
+
+
+def _instance_pin_rects(design: DesignObject) -> List[MetalRect]:
+    """Every placed pin shape, tagged with the net it connects to.
+
+    Unconnected pins get a private name, so any routed metal of another net
+    that lands on them is a short (the cell's internal node).
+    """
+    out: List[MetalRect] = []
+    lib = design.library.get("cells") or {}
+    for name, inst in design.instances.items():
+        info = design.cells.get(name, {})
+        cell = lib.get(info.get("cell_type") or "", {})
+        pmap = info.get("pins") or {}
+        ox = float(inst["x"])
+        oy = float(inst["y"])
+        ori = str(inst.get("orientation") or "N")
+        cw = float(inst.get("width") or cell.get("width") or 0.0)
+        ch = float(inst.get("height") or cell.get("height") or 0.0)
+        for pname, pinfo in (cell.get("pins") or {}).items():
+            net = pmap.get(pname)
+            if not net:
+                up = pname.upper()
+                net = up if up in ("VPWR", "VGND") else f"PIN:{name}/{pname}"
+            for r in pinfo.get("rects") or []:
+                try:
+                    bb = _orient_rect(float(r["x1"]), float(r["y1"]), float(r["x2"]), float(r["y2"]), cw, ch, ori)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                out.append(
+                    MetalRect(
+                        net=str(net),
+                        layer=str(r.get("layer") or "li1"),
+                        bbox=(ox + bb[0], oy + bb[1], ox + bb[2], oy + bb[3]),
+                        width_um=0.0,
+                        kind="pin",
+                    )
+                )
+    return out
+
+
+def _pin_short_checks(pins: List[MetalRect], wires: List[MetalRect]) -> List[dict]:
+    """Routed metal (wires, via pads, power) of one net on another net's pin."""
+    out: List[dict] = []
+    by_layer: Dict[str, List[MetalRect]] = defaultdict(list)
+    for p in pins:
+        by_layer[p.layer].append(p)
+    wires_by: Dict[str, List[MetalRect]] = defaultdict(list)
+    for w in wires:
+        if w.layer in by_layer:
+            wires_by[w.layer].append(w)
+    mod = _native_mod()
+    for layer, prects in by_layer.items():
+        wl = wires_by.get(layer)
+        if not wl:
+            continue
+        if mod is not None:
+            wa = np.array([w.bbox for w in wl], dtype=float).reshape(-1, 4)
+            pa = np.array([p.bbox for p in prects], dtype=float).reshape(-1, 4)
+            WI, PI = mod.box_cross_pairs(wa, pa)
+            cross = zip(WI.tolist(), PI.tolist())
+        else:
+            idx = create_spatial_index()
+            for i, p in enumerate(prects):
+                idx.insert(i, p.bbox)
+            cross = ((k, i) for k, w in enumerate(wl) for i in idx.intersection(w.bbox))
+        for k, i in cross:
+            w, p = wl[k], prects[i]
+            if w.net == p.net:
+                continue
+            if edge_gap(w.bbox, p.bbox) < 0:
+                out.append(
+                    _hit(
+                        "short",
+                        f"{layer}.pin.short",
+                        net_a=w.net,
+                        net_b=p.net,
+                        layer=layer,
+                        bbox_a=w.bbox,
+                        bbox_b=p.bbox,
+                    )
+                )
     return out
 
 
@@ -440,6 +533,10 @@ def run_drc(
     if obs:
         violations.extend(_obs_checks(obs, wires, boxes_overlap))
 
+    pins_geom: List[MetalRect] = geom.get("pins") or []
+    if pins_geom:
+        violations.extend(_pin_short_checks(pins_geom, wires))
+
     if do_via and vias:
         violations.extend(_via_checks(vias, wires, tech, pitch))
 
@@ -479,6 +576,7 @@ def run_drc(
             "wires": len(wires),
             "vias": len(vias),
             "obs": len(obs),
+            "pins": len(pins_geom),
         },
     }
 
@@ -963,6 +1061,28 @@ def _pin_xy(design: DesignObject, inst: str, pin: str) -> Optional[Point]:
     )
 
 
+def _pin_shapes(design: DesignObject, inst: str, pin: str) -> List[Tuple[str, BBox]]:
+    """Absolute (layer, bbox) of every metal/li1 rect of ``inst/pin``."""
+    placed = design.instances.get(inst)
+    if placed is None:
+        return []
+    ctype = design.cells.get(inst, {}).get("cell_type", "")
+    cell = (design.library.get("cells") or {}).get(ctype or "", {})
+    rects = (((cell.get("pins") or {}).get(pin) or {}).get("rects")) or []
+    ox, oy = float(placed["x"]), float(placed["y"])
+    ori = str(placed.get("orientation") or "N")
+    cw = float(placed.get("width") or cell.get("width") or 0.0)
+    ch = float(placed.get("height") or cell.get("height") or 0.0)
+    out: List[Tuple[str, BBox]] = []
+    for r in rects:
+        try:
+            loc = _orient_rect(float(r["x1"]), float(r["y1"]), float(r["x2"]), float(r["y2"]), cw, ch, ori)
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append((str(r.get("layer") or "li1"), (ox + loc[0], oy + loc[1], ox + loc[2], oy + loc[3])))
+    return out
+
+
 def _point_on_seg(px: float, py: float, seg: dict, tol: float) -> bool:
     x1, y1 = float(seg["x1"]), float(seg["y1"])
     x2, y2 = float(seg["x2"]), float(seg["y2"])
@@ -1104,6 +1224,21 @@ def _connectivity_opens(
                         link(p, sa)
                         link(p, sb)
                         on_wire = True
+                        break
+            if not on_wire and not str(inst).startswith("PORT:"):
+                # a wire on the pin's own layer that lands on the pin shape
+                # connects it, wherever the access point sits on the pin
+                for layer, pbb in _pin_shapes(design, inst, pin):
+                    for seg in segs:
+                        if str(seg.get("layer")) != layer:
+                            continue
+                        sb_ = inflate_segment(seg, 0.0)
+                        if sb_[0] <= pbb[2] and pbb[0] <= sb_[2] and sb_[1] <= pbb[3] and pbb[1] <= sb_[3]:
+                            link(p, _snap_pt(float(seg["x1"]), float(seg["y1"]), snap))
+                            link(p, _snap_pt(float(seg["x2"]), float(seg["y2"]), snap))
+                            on_wire = True
+                            break
+                    if on_wire:
                         break
             if on_wire:
                 continue

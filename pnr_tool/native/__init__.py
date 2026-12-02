@@ -24,6 +24,19 @@ else:
         _reason = f"not built ({type(exc).__name__}: {exc})"
 
 
+_droute: Optional[Any] = None
+if _native is not None:
+    try:
+        from pnr_tool import _pnr_droute as _droute  # type: ignore[attr-defined,no-redef]
+    except Exception:  # pragma: no cover - depends on the build
+        _droute = None
+
+
+def droute() -> Optional[Any]:
+    """The compiled detailed-router kernel, or None (pure-Python mirror is used)."""
+    return _droute
+
+
 def native() -> Optional[Any]:
     """The compiled module, or None when the fallback is in use."""
     return _native
