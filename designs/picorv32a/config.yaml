@@ -19,7 +19,7 @@ placement:
   io_pull: 0.02
 
 cts:
-  max_fanout: 24
+  max_fanout: 16        # match opt/sta max_fanout so clock leaf nets are not DRV violations
   max_levels: 8
 
 report:
@@ -27,6 +27,7 @@ report:
   layout_max_segments: 80000
 
 sta:
+  io_delay_fraction: 0.2   # OpenLane IO_PCT: inputs/outputs constrained at 20% of the period (max and min)
   setup_ns: 0.05
   hold_ns: 0.02
   uncertainty_ns: 0.1

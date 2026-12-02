@@ -15,6 +15,7 @@ from pnr_tool.checkers.sdc import (
     multicycle_offset,
     port_input_delay_ns,
     port_output_delay_ns,
+    with_default_io_delays,
 )
 from pnr_tool.design.object import DesignObject
 from pnr_tool.pdk.tech import layer_rc_per_um
@@ -852,6 +853,7 @@ def run_sta(
         if clk.get("period_ns"):
             clock_period_ns = float(clk["period_ns"])
             break
+    sdc = with_default_io_delays(sdc, config, clock_period_ns)
     corner = sta_cfg.get("corner", "ff")
     wire_model = str(sta_cfg.get("wire_model", "tree_elmore"))
     use_per_sink_cts = bool(sta_cfg.get("use_per_sink_cts", True))
@@ -1327,7 +1329,7 @@ def run_sta(
         mc_setup = multicycle_offset(sdc, launch or "", pname, "setup", clock_period_ns)
         mc_hold = multicycle_offset(sdc, launch or "", pname, "hold", clock_period_ns)
         req_setup = clock_period_ns - od - setup_fb - uncertainty + mc_setup
-        req_hold = od + hold_fb - mc_hold
+        req_hold = hold_fb - od - mc_hold
         _record_check(
             "setup",
             f"PORT:{pname}/PAD",
