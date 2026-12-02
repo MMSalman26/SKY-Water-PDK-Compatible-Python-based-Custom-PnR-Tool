@@ -39,7 +39,7 @@ class ElectrostaticPlacement(PlacementAlgorithm):
         ec = dict(pc.get("eplace") or {})
         row_h = float(pc.get("row_height_um", design.tech.get("site_height_um", 2.72)))
         seed = int(pc.get("seed", 42))
-        max_iter = int(ec.get("max_iterations", 400))
+        max_iter = int(ec.get("max_iterations", 1000))
         target_overflow = float(ec.get("target_overflow", 0.08))
         target_density = ec.get("target_density")
         refine_passes = max(0, int(pc.get("refine_passes", 2)))
@@ -52,6 +52,29 @@ class ElectrostaticPlacement(PlacementAlgorithm):
             estimate_die_area(design, config)
         if not design.meta.get("port_positions"):
             assign_port_positions(design)
+        if (
+            str(pc.get("io_placement", "placement")) == "placement"
+            and design.ports
+            and not design.meta.get("port_sides")
+            and not pc.get("_pin_pass")
+        ):
+            # ioplacer flow: a quick global placement, ports to the boundary
+            # next to the cells they connect to, then the real placement.
+            import copy
+
+            pre_cfg = copy.deepcopy(config)
+            pre_pc = pre_cfg.setdefault("placement", {})
+            pre_pc["_pin_pass"] = True
+            pre_pc["timing_driven"] = False
+            pre_pc["detailed_placement"] = False
+            pre_pc["refine_passes"] = 0
+            pre_pc.setdefault("eplace", {})["target_overflow"] = max(target_overflow, 0.25)
+            pre = self.execute(design, pre_cfg)
+            centres = {
+                c: (float(v["x"]) + float(v["width"]) / 2, float(v["y"]) + float(v["height"]) / 2)
+                for c, v in pre.items()
+            }
+            assign_port_positions(design, centres)
 
         lib_cells = design.library.get("cells", {})
         widths = np.array([float(lib_cells.get(design.cells[c]["cell_type"], {}).get("width", 1.38)) for c in cells])
@@ -70,7 +93,8 @@ class ElectrostaticPlacement(PlacementAlgorithm):
         nid: List[int] = []
         fixed_xy: List[Tuple[float, float]] = []
         n_nets = 0
-        for ninfo in design.nets.values():
+        ep_net_names: List[str] = []
+        for net_name, ninfo in design.nets.items():
             movable = set()
             fixed = []
             for inst, _pin in ninfo.get("pins", []):
@@ -91,12 +115,44 @@ class ElectrostaticPlacement(PlacementAlgorithm):
                 mem.append(n + len(fixed_xy))
                 nid.append(n_nets)
                 fixed_xy.append(xy)
+            ep_net_names.append(net_name)
             n_nets += 1
         mem_a = np.asarray(mem, dtype=np.intp)
         nid_a = np.asarray(nid, dtype=np.intp)
         fx_arr = np.array([p[0] for p in fixed_xy]) if fixed_xy else np.zeros(0)
         fy_arr = np.array([p[1] for p in fixed_xy]) if fixed_xy else np.zeros(0)
         pins_per_cell = np.bincount(mem_a[mem_a < n], minlength=n).astype(float) if n_nets else np.zeros(n)
+
+        # Net weights: external (design.meta["net_weights"], e.g. from a timing
+        # optimizer) times our own timing-criticality weights, updated as the
+        # placement spreads (RePlAce timing-driven mode).
+        ext_w = design.meta.get("net_weights") or {}
+        base_w = np.array([float(ext_w.get(nm, 1.0)) for nm in ep_net_names]) if n_nets else np.ones(0)
+        net_w = base_w.copy()
+        td_on = bool(pc.get("timing_driven", True)) and n_nets > 0
+        td_strength = float(pc.get("timing_net_weight", 2.0))
+        td_exp = float(pc.get("timing_criticality_exponent", 8.0))
+        td_marks = sorted((float(v) for v in (pc.get("timing_update_overflows") or [0.6, 0.4, 0.25, 0.15])), reverse=True)
+        timer = None
+        ep_to_timer = None
+        td_log: List[Dict[str, Any]] = []
+        if td_on:
+            from pnr_tool.algorithms.timing_weights import PlacementTimer, criticality_weights
+
+            timer = PlacementTimer(design, idx)
+            tpos = {nm: k for k, nm in enumerate(timer.net_names)}
+            ep_to_timer = np.array([tpos.get(nm, -1) for nm in ep_net_names], dtype=np.intp)
+            if not np.any(ep_to_timer >= 0):
+                td_on = False
+
+        def update_timing_weights(v: np.ndarray, ovf_now: float) -> None:
+            nonlocal net_w
+            crit, info = timer.criticality(v[:n], v[n:])
+            c = np.where(ep_to_timer >= 0, crit[np.maximum(ep_to_timer, 0)], 0.0)
+            w_new = base_w * criticality_weights(c, td_strength, td_exp)
+            net_w = np.maximum(net_w, w_new)
+            td_log.append({"overflow": round(ovf_now, 3), "dmax_ns": info["dmax_ns"],
+                           "critical_nets": int(np.sum(c > 0.9))})
 
         # --- bin grid ---------------------------------------------------------
         m = int(ec.get("bins", 0)) or int(2 ** max(4, min(7, math.ceil(math.log2(math.sqrt(n) * 1.0 + 1)))))
@@ -107,11 +163,29 @@ class ElectrostaticPlacement(PlacementAlgorithm):
         td = max(td, util)
         dens = _Density(m, minx, miny, die_w, die_h, widths, heights, td)
 
+        # Routability-driven mode (RePlAce): once the placement has mostly
+        # spread, estimate routing demand with RUDY, inflate cells in bins
+        # whose demand exceeds the track supply, and keep spreading.
+        rd_on = bool(pc.get("routability_driven", True)) and n_nets > 0
+        rd_marks = sorted((float(v) for v in (pc.get("routability_update_overflows") or [0.3, 0.2])), reverse=True)
+        rd_target = float(pc.get("routability_target", 1.5))
+        rd_max = float(pc.get("routability_max_inflation", 2.5))
+        sup_h, sup_v = _track_supply(design, config)
+        infl = np.ones(n)
+        rd_log: List[Dict[str, Any]] = []
+
         # --- initial placement: cluster at centre (ePlace mIP stand-in) --------
         rng = np.random.default_rng(seed)
         cx0 = np.full(n, minx + die_w / 2) + rng.normal(0, die_w * 0.02, n)
         cy0 = np.full(n, miny + die_h / 2) + rng.normal(0, die_h * 0.02, n)
         x = np.concatenate([cx0, cy0])  # cell centres
+        if bool(ec.get("initial_place", False)) and n_nets:
+            # Quadratic (bound-to-bound) initial placement, as RePlAce's mIP:
+            # cells start near their wirelength optimum instead of in one blob.
+            x[:n] = _b2b_initial(x[:n], fx_arr, mem_a, nid_a, n_nets, n, minx + die_w / 2,
+                                 int(ec.get("initial_place_iterations", 6)))
+            x[n:] = _b2b_initial(x[n:], fy_arr, mem_a, nid_a, n_nets, n, miny + die_h / 2,
+                                 int(ec.get("initial_place_iterations", 6)))
 
         def clamp(v: np.ndarray) -> np.ndarray:
             vx = np.clip(v[:n], minx + widths / 2, minx + die_w - widths / 2)
@@ -123,8 +197,8 @@ class ElectrostaticPlacement(PlacementAlgorithm):
         def wl_grad(v: np.ndarray, gamma: float) -> Tuple[float, np.ndarray]:
             if not n_nets:
                 return 0.0, np.zeros(2 * n)
-            gx, wx = _wa_grad(np.concatenate([v[:n], fx_arr]), mem_a, nid_a, n_nets, gamma)
-            gy, wy = _wa_grad(np.concatenate([v[n:], fy_arr]), mem_a, nid_a, n_nets, gamma)
+            gx, wx = _wa_grad(np.concatenate([v[:n], fx_arr]), mem_a, nid_a, n_nets, gamma, net_w)
+            gy, wy = _wa_grad(np.concatenate([v[n:], fy_arr]), mem_a, nid_a, n_nets, gamma, net_w)
             return wx + wy, np.concatenate([gx[:n], gy[:n]])
 
         # initial gamma / lambda (ePlace eq. 38-ish)
@@ -133,8 +207,10 @@ class ElectrostaticPlacement(PlacementAlgorithm):
         _w, gw = wl_grad(x, gamma)
         _e, gd = dens.grad(x[:n], x[n:])
         lam = float(np.sum(np.abs(gw))) / max(float(np.sum(np.abs(gd))), 1e-12)
-        lam *= float(ec.get("initial_lambda_scale", 1.0))
-        mu_max = float(ec.get("lambda_growth_max", 1.1))
+        lam *= float(ec.get("initial_lambda_scale", 0.01))
+        mu_max = float(ec.get("lambda_growth_max", 1.05))
+        mu_min = float(ec.get("lambda_growth_min", 0.95))
+        ref_dh = float(ec.get("reference_hpwl_change", 0.01))
 
         def precond(lmb: float) -> np.ndarray:
             p = np.maximum(pins_per_cell + lmb * areas, 1.0)
@@ -145,39 +221,100 @@ class ElectrostaticPlacement(PlacementAlgorithm):
             _b, g2 = dens.grad(v[:n], v[n:])
             return (g1 + lmb * g2) / precond(lmb)
 
-        # Nesterov with Lipschitz-estimated step (ePlace Alg. 1)
+        # Nesterov with a backtracked Lipschitz step (ePlace Alg. 1 + 2).
+        def lipschitz_step(v1: np.ndarray, g1: np.ndarray, v0: np.ndarray, g0: np.ndarray) -> float:
+            dv = float(np.sqrt(np.sum((v1 - v0) ** 2)))
+            dg = float(np.sqrt(np.sum((g1 - g0) ** 2)))
+            if dg <= 1e-12 or dv <= 1e-12:
+                return 0.0
+            return dv / dg
+
         u = x.copy()
         v = x.copy()
         a_k = 1.0
         g_v = total_grad(v, lam, gamma)
         step = 0.1 * bw / max(float(np.max(np.abs(g_v))), 1e-12)
-        prev_v = v.copy()
-        prev_g = g_v.copy()
         iters = 0
         hpwl_prev = None
+        trace = [] if ec.get("trace") else None
+        max_backtrack = int(ec.get("max_backtrack", 10))
+        best = None  # (overflow, hpwl, u) once spreading is nearly done
+        min_ovf = float("inf")
         for it in range(max_iter):
             iters = it + 1
-            u_new = clamp(v - step * g_v)
-            a_new = (1 + math.sqrt(4 * a_k * a_k + 1)) / 2
-            v = clamp(u_new + (a_k - 1) / a_new * (u_new - u))
-            u, a_k = u_new, a_new
+            for _bt in range(max_backtrack):
+                u_new = clamp(v - step * g_v)
+                a_new = (1 + math.sqrt(4 * a_k * a_k + 1)) / 2
+                v_new = clamp(u_new + (a_k - 1) / a_new * (u_new - u))
+                g_new = total_grad(v_new, lam, gamma)
+                step_new = lipschitz_step(v_new, g_new, v, g_v)
+                if step_new <= 0.0 or step_new > 0.95 * step:
+                    break
+                step = step_new
+            u, v, g_v, a_k = u_new, v_new, g_new, a_new
+            if step_new > 0.0:
+                step = step_new
             ovf = dens.overflow(u[:n], u[n:])
             gamma = _gamma(ovf, bw)
-            # density weight grows faster while wirelength barely changes
             hp = _hpwl(u, n, fx_arr, fy_arr, mem_a, nid_a, n_nets)
             if hpwl_prev is not None and hpwl_prev > 0:
+                # RePlAce/gpl schedule: grow the density weight by mu_max while
+                # HPWL falls, and less (never below mu_min) the faster it rises.
                 dh = (hp - hpwl_prev) / hpwl_prev
-                mu = mu_max if dh < 0 else max(0.75, mu_max * (1.0 - 50 * dh))
-                lam *= min(mu, mu_max)
+                mu = mu_max if dh < 0 else mu_max * mu_max ** (-dh / ref_dh)
+                lam *= min(max(mu, mu_min), mu_max)
             hpwl_prev = hp
-            g_v = total_grad(v, lam, gamma)
-            dv = float(np.linalg.norm(v - prev_v))
-            dg = float(np.linalg.norm(g_v - prev_g))
-            if dg > 1e-12 and dv > 1e-12:
-                step = min(dv / dg, 4.0 * bw / max(float(np.max(np.abs(g_v))), 1e-12))
-            prev_v, prev_g = v.copy(), g_v.copy()
+            if trace is not None and (it % 10 == 0):
+                trace.append((it, round(ovf, 4), round(hp, 1), lam, step))
+            if ovf < 0.3 and (best is None or ovf < best[0] - 0.005 or (ovf < best[0] + 0.005 and hp < best[1])):
+                best = (ovf, hp, u.copy())
+            min_ovf = min(min_ovf, ovf)
+            if td_on and td_marks and ovf <= td_marks[0]:
+                while td_marks and ovf <= td_marks[0]:
+                    td_marks.pop(0)
+                update_timing_weights(u, ovf)
+                g_v = total_grad(v, lam, gamma)
+            if rd_on and rd_marks and ovf <= rd_marks[0]:
+                while rd_marks and ovf <= rd_marks[0]:
+                    rd_marks.pop(0)
+                ratio = _rudy_ratio(u, n, fx_arr, fy_arr, mem_a, nid_a, n_nets, m, minx, miny, die_w, die_h,
+                                    sup_h, sup_v, float(pc.get("routability_detour", 1.3)))
+                bx = np.clip(((u[:n] - minx) / bw).astype(int), 0, m - 1)
+                by = np.clip(((u[n:] - miny) / bh).astype(int), 0, m - 1)
+                r_cell = ratio[bx, by]
+                grow = np.clip((r_cell / rd_target) ** 2.33, 1.0, rd_max)
+                new = np.minimum(infl * grow, rd_max)
+                # never use more than half of the whitespace for inflation
+                budget = 0.5 * max(td * die_w * die_h - float(np.sum(areas)), 0.0)
+                extra = float(np.sum(areas * (new - 1.0)))
+                if extra > budget > 0:
+                    new = 1.0 + (new - 1.0) * (budget / extra)
+                elif budget <= 0:
+                    new = infl
+                hot = int(np.sum(ratio > rd_target))
+                rd_log.append({"overflow": round(ovf, 3), "max_ratio": round(float(ratio.max()), 3),
+                               "hot_bins": hot, "inflated_cells": int(np.sum(new > infl + 1e-6))})
+                if np.any(new > infl + 1e-6):
+                    infl = new
+                    dens = _Density(m, minx, miny, die_w, die_h, widths * infl, heights, td)
+                    best = None
+                    min_ovf = float("inf")
+                    a_k = 1.0
+                    v = u.copy()
+                    g_v = total_grad(v, lam, gamma)
+                    continue
             if ovf <= target_overflow and it > 20:
                 break
+            # Diverging (overflow climbing back well above its minimum): restart
+            # momentum, which stops the overshoot ePlace shows at high lambda.
+            if ovf > min_ovf + 0.03 and min_ovf < 0.3:
+                a_k = 1.0
+                v = u.copy()
+                g_v = total_grad(v, lam, gamma)
+                if ovf > min_ovf + 0.08:
+                    break
+        if best is not None and dens.overflow(u[:n], u[n:]) > best[0] + 0.005:
+            u = best[2]
         xs_c, ys_c = u[:n], u[n:]
         design.meta["eplace"] = {
             "iterations": iters,
@@ -186,16 +323,39 @@ class ElectrostaticPlacement(PlacementAlgorithm):
             "target_density": round(td, 3),
             "hpwl_um": round(float(_hpwl(u, n, fx_arr, fy_arr, mem_a, nid_a, n_nets)), 1),
         }
+        if rd_on:
+            design.meta["eplace"]["routability_updates"] = rd_log
+            design.meta["eplace"]["inflated_area_ratio"] = round(float(np.sum(areas * infl) / np.sum(areas)), 4)
+        if td_on:
+            design.meta["eplace"]["timing_updates"] = td_log
+            design.meta["eplace"]["weighted_nets"] = int(np.sum(net_w > base_w * 1.01))
+        if trace is not None:
+            design.meta["eplace_trace"] = trace
 
         # --- legalize + refine --------------------------------------------------
         site = site_width(design)
         lx, ly, overflow = abacus_legalize(
             xs_c - widths / 2, ys_c - heights / 2, widths, minx, miny, die_w, row_h, rows, site
         )
+        disp = np.abs(lx - (xs_c - widths / 2)) + np.abs(ly - (ys_c - heights / 2))
+        design.meta["legalization"] = {
+            "mean_disp_um": round(float(np.mean(disp)), 3),
+            "max_disp_um": round(float(np.max(disp)), 3),
+            "overflow_cells": int(overflow),
+        }
         moved = 0
+        dp_stats: Dict[str, int] = {}
+        if bool(pc.get("detailed_placement", True)) and n_nets:
+            from pnr_tool.algorithms.detailed_place import improve_placement
+
+            lx, ly, dp_stats = improve_placement(
+                lx, ly, widths, mem_a, nid_a, n_nets, fx_arr, fy_arr, n, minx, miny, die_w,
+                row_h, rows, site, net_w=net_w, passes=int(pc.get("detailed_passes", 2)),
+            )
         if refine_passes and n_nets:
             lx, moved = _swap_refine(lx, ly, widths, mem_a, nid_a, n_nets, fx_arr, fy_arr, n, refine_passes, row_h, miny)
         design.meta["placement_refine_moves"] = moved
+        design.meta["detailed_placement"] = dp_stats
         design.meta["placement_overflow_cells"] = int(overflow)
         design.meta["die_expanded_by_legalizer"] = False
         design.die_area = (minx, miny, minx + die_w, maxy)
@@ -213,12 +373,145 @@ class ElectrostaticPlacement(PlacementAlgorithm):
         return out
 
 
+# ------------------------------------------------------------- initial place
+
+
+def _b2b_initial(
+    c0: np.ndarray, fixed: np.ndarray, mem: np.ndarray, nid: np.ndarray,
+    n_nets: int, n: int, centre: float, iterations: int,
+) -> np.ndarray:
+    """Bound-to-bound quadratic placement along one axis (Spindler, Kraftwerk2).
+
+    Each net connects every pin to the net's two extreme pins with weight
+    ``2 / ((p - 1) * distance)``; re-solving with updated weights makes the
+    quadratic cost match HPWL. Fixed ports anchor the system; a weak pull to
+    the die centre keeps cells with no path to a port well-posed.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import cg
+
+    c = c0.astype(float).copy()
+    order = np.argsort(nid, kind="stable")
+    mem_s, nid_s = mem[order], nid[order]
+    starts = np.flatnonzero(np.r_[True, nid_s[1:] != nid_s[:-1]])
+    counts = np.diff(np.r_[starts, len(nid_s)])
+    deg = np.repeat(counts, counts).astype(float)
+    eps = 1e-2
+    anchor = 1e-4
+    for _ in range(max(1, iterations)):
+        allc = np.concatenate([c, fixed])
+        val = allc[mem_s]
+        # index (into mem_s) of each net's min and max pin
+        imax = starts + np.array([int(np.argmax(val[a:a + k])) for a, k in zip(starts, counts)], dtype=np.intp)
+        imin = starts + np.array([int(np.argmin(val[a:a + k])) for a, k in zip(starts, counts)], dtype=np.intp)
+        net_of = np.repeat(np.arange(len(starts)), counts)
+        rows: List[np.ndarray] = []
+        cols: List[np.ndarray] = []
+        wts: List[np.ndarray] = []
+        pos = np.arange(len(mem_s))
+        for ext in (imin, imax):
+            e = ext[net_of]
+            keep = pos != e
+            # min-max pair only once (from the imin side)
+            if ext is imax:
+                keep &= pos != imin[net_of]
+            a = mem_s[pos[keep]]
+            b = mem_s[e[keep]]
+            w = 2.0 / ((deg[keep] - 1.0) * np.maximum(np.abs(allc[a] - allc[b]), eps))
+            rows.append(a)
+            cols.append(b)
+            wts.append(w)
+        a = np.concatenate(rows)
+        b = np.concatenate(cols)
+        w = np.concatenate(wts)
+        a_mov, b_mov = a < n, b < n
+        # Laplacian on movable cells; fixed pins go to the right-hand side
+        diag = np.bincount(a[a_mov], weights=w[a_mov], minlength=n) + np.bincount(b[b_mov], weights=w[b_mov], minlength=n)
+        both = a_mov & b_mov
+        off = coo_matrix(
+            (np.concatenate([-w[both], -w[both]]), (np.concatenate([a[both], b[both]]), np.concatenate([b[both], a[both]]))),
+            shape=(n, n),
+        ).tocsr()
+        rhs = np.zeros(n)
+        af = a_mov & ~b_mov
+        rhs += np.bincount(a[af], weights=w[af] * fixed[b[af] - n], minlength=n)
+        bf = b_mov & ~a_mov
+        rhs += np.bincount(b[bf], weights=w[bf] * fixed[a[bf] - n], minlength=n)
+        diag = diag + anchor * max(float(np.mean(diag)), 1e-9)
+        rhs += anchor * max(float(np.mean(diag)), 1e-9) * centre
+        from scipy.sparse import diags
+        mat = off + diags(diag)
+        sol, _info = cg(mat, rhs, x0=c, rtol=1e-6, maxiter=200, M=diags(1.0 / diag))
+        c = sol
+    return c
+
+
+# ---------------------------------------------------------------- routability
+
+
+def _track_supply(design: DesignObject, config: Dict[str, Any]) -> Tuple[float, float]:
+    """Routing track length per unit area (1/um) in each direction."""
+    rc = config.get("routing", {}) or {}
+    layers = (design.tech or {}).get("layers") or {}
+    scale = rc.get("layer_capacity_scale") or {}
+    derate = float((config.get("placement", {}) or {}).get("routability_supply_derate", 0.7))
+    # met1 sits on top of the cells' own rails and pins: count a quarter of it
+    pin_layer = {"met1": 0.25}
+
+    def supply(names: Any, fallback: List[str]) -> float:
+        total = 0.0
+        for name in list(names or fallback):
+            p = float((layers.get(name) or {}).get("pitch_um") or 0.0)
+            if p > 0:
+                total += float(scale.get(name, 1.0)) * pin_layer.get(name, 1.0) / p
+        return total * derate
+
+    return (supply(rc.get("horizontal_layers"), ["met1", "met3", "met5"]),
+            supply(rc.get("vertical_layers"), ["met2", "met4"]))
+
+
+def _rudy_ratio(
+    v: np.ndarray, n: int, fx: np.ndarray, fy: np.ndarray, mem: np.ndarray, nid: np.ndarray,
+    n_nets: int, m: int, minx: float, miny: float, w: float, h: float,
+    sup_h: float, sup_v: float, detour: float,
+) -> np.ndarray:
+    """RUDY demand / track supply per bin (max of the two directions).
+
+    Each net's horizontal wire (bbox width) and vertical wire (bbox height) is
+    spread evenly over the bins its bounding box covers (Spindler & Johannes,
+    DATE'07).
+    """
+    bw, bh = w / m, h / m
+    xs = np.concatenate([v[:n], fx])[mem]
+    ys = np.concatenate([v[n:], fy])[mem]
+    xmax, xmin = _net_max_min(xs, nid, n_nets)
+    ymax, ymin = _net_max_min(ys, nid, n_nets)
+    i0 = np.clip(((xmin - minx) / bw).astype(int), 0, m - 1)
+    i1 = np.clip(((xmax - minx) / bw).astype(int), 0, m - 1)
+    j0 = np.clip(((ymin - miny) / bh).astype(int), 0, m - 1)
+    j1 = np.clip(((ymax - miny) / bh).astype(int), 0, m - 1)
+    cover = (i1 - i0 + 1) * (j1 - j0 + 1)
+    out = np.zeros((m, m))
+    for length, sup in ((xmax - xmin, sup_h), (ymax - ymin, sup_v)):
+        val = length * detour / cover / (bw * bh) / max(sup, 1e-9)
+        diff = np.zeros((m + 1, m + 1))
+        np.add.at(diff, (i0, j0), val)
+        np.add.at(diff, (i1 + 1, j0), -val)
+        np.add.at(diff, (i0, j1 + 1), -val)
+        np.add.at(diff, (i1 + 1, j1 + 1), val)
+        out = np.maximum(out, np.cumsum(np.cumsum(diff, axis=0), axis=1)[:m, :m])
+    return out
+
+
 # ------------------------------------------------------------------ wirelength
 
 
 def _gamma(overflow: float, bin_w: float) -> float:
     """WA smoothing length: wide while cells overlap, tight once spread."""
-    k = 20.0 / 9.0 * (min(max(overflow, 0.0), 1.0) - 0.1)
+    # RePlAce/gpl: coefficient 0.25 / bin * 10^(1 - 20/9 (ovf - 0.1)), i.e.
+    # gamma = 4 bins * 10^(20/9 (ovf - 0.1) - 1): 40 bins at full overlap,
+    # 0.4 bins once spread.
+    k = 20.0 / 9.0 * (min(max(overflow, 0.1), 1.0) - 0.1) - 1.0
     return 4.0 * bin_w * (10.0 ** k)
 
 
@@ -247,7 +540,8 @@ def _net_max_min(c: np.ndarray, nid: np.ndarray, n_nets: int) -> Tuple[np.ndarra
 
 
 def _wa_grad(
-    coord: np.ndarray, mem: np.ndarray, nid: np.ndarray, n_nets: int, gamma: float
+    coord: np.ndarray, mem: np.ndarray, nid: np.ndarray, n_nets: int, gamma: float,
+    weights: "np.ndarray | None" = None,
 ) -> Tuple[np.ndarray, float]:
     """Weighted-average wirelength along one axis and its gradient."""
     c = coord[mem]
@@ -261,8 +555,13 @@ def _wa_grad(
     wa_p = ta / sa
     wa_m = tb / sb
     g = a / sa[nid] * (1.0 + (c - wa_p[nid]) / gamma) - b / sb[nid] * (1.0 - (c - wa_m[nid]) / gamma)
+    if weights is not None:
+        g = g * weights[nid]
+        wl = float(np.sum(weights * (wa_p - wa_m)))
+    else:
+        wl = float(np.sum(wa_p - wa_m))
     grad = np.bincount(mem, weights=g, minlength=len(coord))
-    return grad, float(np.sum(wa_p - wa_m))
+    return grad, wl
 
 
 def _hpwl(v: np.ndarray, n: int, fx: np.ndarray, fy: np.ndarray, mem: np.ndarray, nid: np.ndarray, n_nets: int) -> float:
@@ -356,7 +655,22 @@ class _Density:
         by = np.clip(((cy - self.miny) / self.bh).astype(int), 0, self.m - 1)
         q = self.area
         energy = float(np.sum(q * psi[bx, by]))
-        return energy, np.concatenate([-q * ex[bx, by], -q * ey[bx, by]])
+        # Field sampled bilinearly between bin centres: cells sharing a bin
+        # feel different forces, so they separate instead of moving as a block.
+        fx = np.clip((cx - self.minx) / self.bw - 0.5, 0.0, self.m - 1.0)
+        fy = np.clip((cy - self.miny) / self.bh - 0.5, 0.0, self.m - 1.0)
+        i0 = np.minimum(fx.astype(int), self.m - 2) if self.m > 1 else np.zeros(len(fx), int)
+        j0 = np.minimum(fy.astype(int), self.m - 2) if self.m > 1 else np.zeros(len(fy), int)
+        i1 = np.minimum(i0 + 1, self.m - 1)
+        j1 = np.minimum(j0 + 1, self.m - 1)
+        tx = fx - i0
+        ty = fy - j0
+
+        def interp(f: np.ndarray) -> np.ndarray:
+            return ((1 - tx) * (1 - ty) * f[i0, j0] + tx * (1 - ty) * f[i1, j0]
+                    + (1 - tx) * ty * f[i0, j1] + tx * ty * f[i1, j1])
+
+        return energy, np.concatenate([-q * interp(ex), -q * interp(ey)])
 
 
 def _idst_x_idct_y(c: np.ndarray) -> np.ndarray:

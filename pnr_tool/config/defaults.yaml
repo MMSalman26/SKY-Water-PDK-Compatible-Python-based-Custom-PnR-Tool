@@ -48,7 +48,8 @@ ir_drop:
   leakage_unit_w: 1.0e-9
   corner: tt                 # ff 1.95 / tt 1.8 / ss 1.60; else tech.vdd
   # Setup-corner IR on ss (1.60 V) is the interesting stress vs tt 1.8 V
-  source_type: straps        # ring | straps | bumps  (straps closer to PDNSim than FULL-ring)
+  source_type: ring          # ring | straps | bumps. ring = supply enters at the core ring (block-level
+                             # sign-off view); straps makes every strap node ideal and hides mesh drop
   bump_n: 4
   j_max_ma_per_um: 1.0       # SkyWater-ish EM ballpark; ranking signal
   write_spice: true
@@ -102,11 +103,29 @@ placement:
   max_step_um: 2.0
   io_pull: 0.01         # pull cells tied to ports toward die edges
   rect_pull: 0.04       # soft pull toward uniform rectangular slots
-  timing_weight: 0.35   # extra pull on nets longer than the median HPWL
+  timing_weight: 0.35   # force_directed only: extra pull on nets longer than the median HPWL
+  aspect_ratio: 1.0     # die height / width
+  io_placement: placement  # placement = ports next to their logic (quick place, pins, place); even = spread by name
+  timing_driven: true   # ePlace: re-weight critical nets as the placement spreads
+  timing_net_weight: 2.0
+  timing_criticality_exponent: 8.0
+  timing_update_overflows: [0.6, 0.4, 0.25, 0.15]
+  routability_driven: true  # ePlace: RUDY congestion estimate, inflate cells in hot bins (RePlAce)
+  routability_update_overflows: [0.3, 0.2]
+  routability_target: 1.5   # RUDY demand / track supply above which a bin's cells are inflated
+  routability_max_inflation: 2.5
+  routability_detour: 1.3
+  routability_supply_derate: 0.7
+  detailed_placement: true  # global moves into whitespace + swaps after legalization
+  detailed_passes: 2
   refine_passes: 2      # adjacent in-row swaps that cut HPWL
   legalizer: spread     # force_directed only: spread (fill rows edge to edge) | abacus
   eplace:               # default placer (alias eplace): WA wirelength + electrostatic density
-    max_iterations: 400
+    max_iterations: 1000
+    initial_lambda_scale: 0.01  # starting density weight, relative to |grad WL| / |grad density|
+    lambda_growth_max: 1.05     # RePlAce mu schedule (density weight growth per iteration)
+    lambda_growth_min: 0.95
+    initial_place: false        # bound-to-bound quadratic start (helps little with the gpl schedule)
     target_overflow: 0.08 # stop once bin overflow is below this
     target_density: null  # null = utilization + 0.08
     bins: 0               # 0 = auto (power of two near sqrt(cells))
@@ -151,8 +170,12 @@ decap:
 
 # CTS (TritonCTS-inspired clustering)
 cts:
-  max_fanout: 16
+  max_fanout: 16        # sinks per leaf buffer
+  branch_fanout: 4      # children per buffer above the leaves (H-tree like)
   max_levels: 10
+  rebuild_existing: true  # replace a clock tree already in the netlist (e.g. OpenLane final GL)
+  balance: true         # size buffers level by level to cut skew
+  balance_rounds: 3
   buffer_cell: null     # null → tech.default_clock_buffer
 
 # Reporting

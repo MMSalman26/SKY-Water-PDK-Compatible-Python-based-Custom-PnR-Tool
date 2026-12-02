@@ -56,23 +56,26 @@ def plan_power(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
 
-    # Core rings: VDD outer-ish on met5, VSS slightly inset on met4
-    add("VPWR", vdd_layer, x0, y0, x1, y0, "ring", ring_w)
-    add("VPWR", vdd_layer, x1, y0, x1, y1, "ring", ring_w)
-    add("VPWR", vdd_layer, x1, y1, x0, y1, "ring", ring_w)
-    add("VPWR", vdd_layer, x0, y1, x0, y0, "ring", ring_w)
-
-    inset = min(2.0, (x1 - x0) * 0.05, (y1 - y0) * 0.05)
-    sx0, sy0, sx1, sy1 = x0 + inset, y0 + inset, x1 - inset, y1 - inset
-    add("VGND", vss_layer, sx0, sy0, sx1, sy0, "ring", ring_w)
-    add("VGND", vss_layer, sx1, sy0, sx1, sy1, "ring", ring_w)
-    add("VGND", vss_layer, sx1, sy1, sx0, sy1, "ring", ring_w)
-    add("VGND", vss_layer, sx0, sy1, sx0, sy0, "ring", ring_w)
-
     layout = str(pcfg.get("strap_layout", "interleaved"))
+    layers_t = (design.tech or {}).get("layers") or {}
+
+    def min_sp(layer: str) -> float:
+        return float((layers_t.get(layer) or {}).get("min_spacing_um") or 0.3)
+
     if layout == "legacy":
-        # Old abstraction: VDD straps vertical on met5, VSS horizontal on met4
-        # (both against the layer's preferred direction).
+        # Core rings: VDD on met5, VSS slightly inset on met4 (old abstraction)
+        add("VPWR", vdd_layer, x0, y0, x1, y0, "ring", ring_w)
+        add("VPWR", vdd_layer, x1, y0, x1, y1, "ring", ring_w)
+        add("VPWR", vdd_layer, x1, y1, x0, y1, "ring", ring_w)
+        add("VPWR", vdd_layer, x0, y1, x0, y0, "ring", ring_w)
+        inset = min(2.0, (x1 - x0) * 0.05, (y1 - y0) * 0.05)
+        sx0, sy0, sx1, sy1 = x0 + inset, y0 + inset, x1 - inset, y1 - inset
+        add("VGND", vss_layer, sx0, sy0, sx1, sy0, "ring", ring_w)
+        add("VGND", vss_layer, sx1, sy0, sx1, sy1, "ring", ring_w)
+        add("VGND", vss_layer, sx1, sy1, sx0, sy1, "ring", ring_w)
+        add("VGND", vss_layer, sx0, sy1, sx0, sy0, "ring", ring_w)
+        # VDD straps vertical on met5, VSS horizontal on met4 (both against the
+        # layer's preferred direction).
         x = x0 + pitch
         while x < x1 - pitch * 0.5:
             add("VPWR", vdd_layer, x, y0, x, y1, "strap", strap_w)
@@ -82,22 +85,52 @@ def plan_power(design: DesignObject, config: Dict[str, Any]) -> Dict[str, Any]:
             add("VGND", vss_layer, x0, y, x1, y, "strap", strap_w)
             y += pitch
     else:
-        # pdngen-style mesh: straps follow each layer's preferred direction and
-        # carry both nets in VPWR/VGND pairs, so every follow-pin rail crosses
-        # straps of its own net (via stack) all along the row.
+        # pdngen-style: two concentric rings (VPWR outer, VGND inner), each
+        # with its horizontal sides on the horizontal strap layer and its
+        # vertical sides on the vertical one, so a ring side never runs on the
+        # same layer across a strap of the other net. Straps follow each
+        # layer's preferred direction in VPWR/VGND pairs and stay clear of the
+        # parallel ring sides; every follow-pin rail crosses straps of its own
+        # net (via stack) all along the row.
         v_layer = str(pcfg.get("vertical_strap_layer", "met4"))
         h_layer = str(pcfg.get("horizontal_strap_layer", "met5"))
+        rw_h = max(ring_w, float((layers_t.get(h_layer) or {}).get("width_um") or 0.0))
+        rw_v = max(ring_w, float((layers_t.get(v_layer) or {}).get("width_um") or 0.0))
+        gap = max(min_sp(h_layer), min_sp(v_layer))
+        ring_pitch = max(rw_h, rw_v) + gap
+        rings = []
+        for k, net in enumerate(("VPWR", "VGND")):
+            rx0, ry0 = x0 + max(rw_v, rw_h) / 2 + k * ring_pitch, y0 + max(rw_v, rw_h) / 2 + k * ring_pitch
+            rx1, ry1 = x1 - max(rw_v, rw_h) / 2 - k * ring_pitch, y1 - max(rw_v, rw_h) / 2 - k * ring_pitch
+            if rx1 - rx0 < 2 * ring_pitch or ry1 - ry0 < 2 * ring_pitch:
+                break
+            rings.append((net, rx0, ry0, rx1, ry1))
+            add(net, h_layer, rx0 - rw_v / 2, ry0, rx1 + rw_v / 2, ry0, "ring", rw_h)
+            add(net, h_layer, rx0 - rw_v / 2, ry1, rx1 + rw_v / 2, ry1, "ring", rw_h)
+            add(net, v_layer, rx0, ry0 - rw_h / 2, rx0, ry1 + rw_h / 2, "ring", rw_v)
+            add(net, v_layer, rx1, ry0 - rw_h / 2, rx1, ry1 + rw_h / 2, "ring", rw_v)
+        if rings:
+            _n, ix0, iy0, ix1, iy1 = rings[-1]
+            ox0, oy0, ox1, oy1 = rings[0][1], rings[0][2], rings[0][3], rings[0][4]
+        else:
+            ix0, iy0, ix1, iy1 = x0, y0, x1, y1
+            ox0, oy0, ox1, oy1 = x0, y0, x1, y1
+        # strap centrelines must clear the inner ring's parallel side
+        sx_lo = ix0 + rw_v / 2 + min_sp(v_layer) + strap_w / 2
+        sx_hi = ix1 - rw_v / 2 - min_sp(v_layer) - strap_w / 2
+        sy_lo = iy0 + rw_h / 2 + min_sp(h_layer) + strap_w / 2
+        sy_hi = iy1 - rw_h / 2 - min_sp(h_layer) - strap_w / 2
         half = pitch * 0.5
-        x = x0 + half
-        while x + half < x1 + 1e-9:
+        x = max(x0 + half, sx_lo)
+        while x + half <= sx_hi + 1e-9:
             # Full core height so the boundary follow-pin rails are tapped too.
             add("VPWR", v_layer, x, miny, x, maxy, "strap", strap_w)
             add("VGND", v_layer, x + half, miny, x + half, maxy, "strap", strap_w)
             x += pitch
-        y = y0 + half
-        while y + half < y1 + 1e-9:
-            add("VPWR", h_layer, x0, y, x1, y, "strap", strap_w)
-            add("VGND", h_layer, x0, y + half, x1, y + half, "strap", strap_w)
+        y = max(y0 + half, sy_lo)
+        while y + half <= sy_hi + 1e-9:
+            add("VPWR", h_layer, ox0, y, ox1, y, "strap", strap_w)
+            add("VGND", h_layer, ox0, y + half, ox1, y + half, "strap", strap_w)
             y += pitch
 
     # Light met1 follow-pin rails (row-aligned abstraction for IR / DRC)
