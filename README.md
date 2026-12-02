@@ -40,8 +40,8 @@ Pure-Python, in-memory **place-and-route (PnR)** tool for **SkyWater 130 nm** (`
 | Placement | ePlace-style electrostatic global place (WA wirelength + DCT Poisson density, Nesterov), Abacus legalize, in-row swaps (`ePlace` / `RePlAce` / `OpenDP`); the older force-directed placer stays available as `force_directed` |
 | Tap / decap | SkyWater HD tap and decap cells only (no fillers) |
 | CTS | Clustered buffered tree with bbox-centre buffers and leaf sizing for skew (`TritonCTS`); STA propagates clock latency through the real buffers |
-| Timing optimization | After placement, after CTS and after routing (`rsz` / `optDesign` ideas): restructures critical AND/OR/XOR chains into prefix trees, repairs max slew / cap / fanout (driver upsizing, buffer trees), sizes gates on violating paths, isolates non-critical loads, fixes hold with delay cells; post-route edits are ECO re-routed. Writes `<top>.final.v` |
-| Routing | Steiner-tree nets, pattern L/Z then maze repair, track assignment (`FastRoute`); on-track pin access with via stacks |
+| Timing optimization | After placement, after CTS and after routing (`rsz` / `optDesign` ideas): restructures critical AND/OR/XOR chains into prefix trees, repairs max slew / cap / fanout (driver upsizing, buffer trees), sizes gates on violating paths, isolates non-critical loads, fixes hold with delay cells; post-route edits are ECO re-routed. Writes `<top>.routed.v` (the post-route netlist after ECO and DRC repair; `<top>.final.v` if the run stops before routing) |
+| Routing | Track-grid detailed router (negotiated rip-up and reroute, on-track pin access, via stacks); post-route ECO re-routes only changed nets; a final DRC repair pass rips up and re-routes each conflicting cluster in a window (more net orders, then neighbouring wires) until DRC is clean (`ecoRoute -fix_drc` idea). The older global router stays available as `routing: global` |
 | DRC | Width-aware shorts/spacing, vias, OBS, min-width, grid (Magic/KLayout *ideas*) |
 | STA | Dual-corner NLDM, tree Elmore, CRPR, SDC subset (`OpenSTA` *ideas*) |
 | IR | Static DC MNA on the planned PDN (`OpenROAD psm` / `PDNSim` *ideas*) |
@@ -408,7 +408,15 @@ python scripts/compare_ir.py --run-dir runs/alu --clock-period-ns 10
 
 ### Timing optimization (`opt:`)
 
-`enable`, `stages` (`post_place`, `post_cts`, `post_route`), `restructure`, `max_fanout` (16), `slew_margin` / `cap_margin` (repair at 80 % of the liberty limits), `setup_margin_ns`, `hold_margin_ns`, `setup_iterations`, `hold_iterations`, `estimate_detour` (pre-route wire estimate scale). Sizing uses every drive strength of a cell family, so `fetch-pdk` now also downloads all drive strengths of the cells a netlist uses, plus buffers, inverters and delay cells. Signoff STA reports `max_slew_violations`, `max_cap_violations` and `max_fanout_violations` next to WNS/TNS.
+`enable`, `stages` (`post_place`, `post_cts`, `post_route`), `restructure`, `max_fanout` (16), `slew_margin` / `cap_margin` (repair at 80 % of the liberty limits), `setup_margin_ns`, `hold_margin_ns`, `setup_iterations`, `hold_iterations`, `estimate_detour` (pre-route wire estimate scale). Sizing uses every drive strength of a cell family, so `fetch-pdk` now also downloads all drive strengths of the cells a netlist uses, plus buffers, inverters and delay cells. Signoff STA reports `max_slew_violations`, `max_cap_violations` and `max_fanout_violations` next to WNS/TNS. `replace_after_opt` (on) re-runs global placement when post-place optimization added many cells (`replace_min_cells`, `replace_min_fraction`), so restructured chains do not pile up into one routing hot spot.
+
+### I/O constraints (`sta:`)
+
+`io_delay_fraction` gives every non-clock input and output a default input/output delay of that fraction of the clock period, for both max and min analysis (OpenLane `IO_PCT`, 0.2 in OpenLane). Ports an SDC constrains explicitly keep their own value. Without it, inputs arrive at t = 0 and every input-to-flop path needs hold delay cells against the propagated clock latency. PicoRV32's config uses 0.2.
+
+### Detailed router (`routing.detail:`)
+
+`max_iters`, `patience` (negotiation rounds without improvement before keeping the best round), `max_access` (access points per pin), `repair_passes`, `repair_orders` (net orders tried per conflicting cluster), `repair_margin_um`, `repair_neighbour_um` (radius of neighbouring wires ripped up when a cluster does not clear).
 
 
 Override via `--config my.yaml`. Useful keys (see `pnr_tool/config/defaults.yaml`):
@@ -603,7 +611,7 @@ Algorithms here are **reimplemented in Python** from public papers and OSS tools
 - Tech data: wire R is sheet resistance / width and pitches follow the sky130A tech LEF. A PDK cache written by an older version (`tech_version` < 2) is corrected automatically when loaded.
 - Static IR only (no VCD / vector / package RLC / thermal co-sim).
 - STA is dual-corner NLDM + Elmore, not CCS / SI / extracted SPEF signoff.
-- Timing optimization does not change logic beyond associative AND/OR/XOR chains (no general resynthesis, no useful skew). Without an incremental router, post-route ECO re-routes the whole design.
+- Timing optimization does not change logic beyond associative AND/OR/XOR chains (no general resynthesis, no useful skew).
 - Pico DRC can take tens of minutes (width-aware geometry + OBS).
 - Headline DRC uses `pass_on` types; enclosure / min-width / offgrid are reported but may not increment that count. Wires are drawn with half-width end extensions and every via gets landing pads on both metals (multi-layer jumps become stacks), so counts are stricter than in versions before this change. The legacy 2 um `short_gcell` proxy is off by default.
 - Hold: with `propagated` clock latency, input-port-to-flop paths with no SDC input delay usually show hold violations equal to the clock tree latency; set a minimum input delay in the SDC to model the external launch.

@@ -210,6 +210,7 @@ class DRouter {
                 if (cnets.empty() || it == max_iters_ || stall >= patience_) break;
                 for (int64_t n : cnodes) hist_[n] += hist_inc_;
                 pres_ *= pres_mult_;
+                if (stall > 0) add_neighbours(order, cnodes, std::min(2 * stall, 8), cnets);
                 std::sort(cnets.begin(), cnets.end(),
                           [&](int32_t a, int32_t b) { return rank[a] < rank[b]; });
                 for (int32_t n : cnets) rip(n);
@@ -228,6 +229,41 @@ class DRouter {
             }
         }
         return history;
+    }
+
+    // Stagnation breaker (DR-worker style): also rip up every net with wiring
+    // within ``rad`` base-grid steps of a conflict node, so the wires that
+    // wall in a congested pin can move too.
+    void add_neighbours(const std::vector<int32_t>& order, const std::vector<int64_t>& cnodes, int rad,
+                        std::vector<int32_t>& cnets) {
+        std::vector<uint8_t> near((size_t)nx_ * ny_, 0);
+        for (int64_t n : cnodes) {
+            int l = layer_of(n), i, j;
+            base_ij(n, l, i, j);
+            for (int dj = -rad; dj <= rad; ++dj) {
+                int jj = j + dj;
+                if (jj < 0 || jj >= ny_) continue;
+                for (int di = -rad; di <= rad; ++di) {
+                    int ii = i + di;
+                    if (ii < 0 || ii >= nx_) continue;
+                    near[(size_t)jj * nx_ + ii] = 1;
+                }
+            }
+        }
+        std::vector<uint8_t> in(pins_.size(), 0);
+        for (int32_t n : cnets) in[n] = 1;
+        for (int32_t net : order) {
+            if (in[net]) continue;
+            for (int64_t n : routes_[net].nodes) {
+                int l = layer_of(n), i, j;
+                base_ij(n, l, i, j);
+                if (near[(size_t)j * nx_ + i]) {
+                    in[net] = 1;
+                    cnets.push_back(net);
+                    break;
+                }
+            }
+        }
     }
 
     py::tuple net_result(int32_t n) const {
@@ -326,6 +362,19 @@ class DRouter {
         return c;
     }
 
+    void mark_via(int32_t net, int64_t n) {
+        if (mark_[n] & 1) return;
+        mark_[n] |= 1;
+        vocc_[n] += 1;
+        NetRoute& R = routes_[net];
+        for (size_t k = R.nodes.size(); k-- > 0;) {
+            if (R.nodes[k] == n) {
+                R.via[k] = 1;
+                break;
+            }
+        }
+    }
+
     void add_usage(int32_t net, int64_t n, bool via) {
         NetRoute& R = routes_[net];
         if (!mine(n)) {
@@ -334,14 +383,18 @@ class DRouter {
             R.nodes.push_back(n);
             R.via.push_back(0);
         }
-        if (via && !(mark_[n] & 1)) {
-            mark_[n] |= 1;
-            vocc_[n] += 1;
-            for (size_t k = R.nodes.size(); k-- > 0;) {
-                if (R.nodes[k] == n) {
-                    R.via[k] = 1;
-                    break;
-                }
+        if (via) mark_via(net, n);
+        // the same net on the layer directly above/below at this point gets a
+        // cut in the extracted geometry: account both nodes as via pads
+        int l = layer_of(n), i, j;
+        base_ij(n, l, i, j);
+        for (int dl = -1; dl <= 1; dl += 2) {
+            int l2 = l + dl;
+            if (l2 < 0 || l2 >= (int)L_.size()) continue;
+            int64_t m = node_at(l2, i, j);
+            if (m >= 0 && mine(m)) {
+                mark_via(net, n);
+                mark_via(net, m);
             }
         }
     }
@@ -661,7 +714,16 @@ class DRouter {
             bbox_of(T, ti0, ti1, tj0, tj1);
             int si0 = ti0, si1 = ti1, sj0 = tj0, sj1 = tj1;
             if (tree_empty) {
-                src = P[first];
+                // the first pin's access node pays its own occupancy (via pad
+                // spacing to other nets' access vias, history, soft reserves)
+                const bool fvia = pin_via_[net][first] != 0;
+                for (auto& s0 : P[first]) {
+                    int l0 = layer_of(s0.first), i0, j0;
+                    base_ij(s0.first, l0, i0, j0);
+                    double c = node_cost(s0.first, l0, i0, j0, fvia, net);
+                    if (c < INF) src.push_back({s0.first, s0.second + c});
+                }
+                if (src.empty()) src = P[first];
                 bbox_of(src, si0, si1, sj0, sj1);
             } else {
                 // nearest tree node to the target box

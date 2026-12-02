@@ -85,6 +85,21 @@ def _needs_replace(summ: Dict[str, Any], config: Dict[str, Any]) -> bool:
     return added >= int(ocfg.get("replace_min_cells", 50)) and added >= float(ocfg.get("replace_min_fraction", 0.01)) * cells
 
 
+def _repair_routes(design: DesignObject, config: Dict[str, Any], timing_s: Dict[str, float]) -> None:
+    """Final DRC repair of the detailed routes (after the post-route ECO)."""
+    if not (design.meta.get("detail_route") or {}).get("grid"):
+        return  # not routed by the detailed router
+    from pnr_tool.algorithms.droute import repair_drc
+
+    t0 = time.perf_counter()
+    summ = repair_drc(design, config)
+    validate_routing(design.routing)
+    timing_s["routing"] += time.perf_counter() - t0
+    hist = summ.get("history") or []
+    if len(hist) > 1:
+        print(f"DRC repair: {hist[0]} -> {summ.get('violations')} violation(s) in {summ.get('passes')} pass(es)")
+
+
 def eco_route(design: DesignObject, config: Dict[str, Any], router: RoutingAlgorithm, nets) -> Dict[str, Any]:
     """Re-route ``nets`` after an optimization edit.
 
@@ -448,6 +463,7 @@ def run_pipeline(
             validate_routing(design.routing)
             timing_s["routing"] += time.perf_counter() - t0
             print(f"ECO routing: {len(eco)} changed net(s) re-routed")
+        _repair_routes(design, config, timing_s)
         mem.sample()
         validate_instances(design.instances, design.die_area)
         design.meta["completed_stage"] = "opt_route"
@@ -456,8 +472,10 @@ def run_pipeline(
         write_layout_view(design, "routing", out_dir, config)
         stage = "opt_route"
 
-    # Final netlist: includes optimizer edits (resized / inserted / restructured cells)
-    final_v = write_verilog(design, out_dir / f"{design.name}.final.v")
+    # Final netlist: includes optimizer edits (resized / inserted / restructured
+    # cells); after routing it is the routed (post-route ECO + DRC repair) netlist
+    suffix = "routed" if design.routing else "final"
+    final_v = write_verilog(design, out_dir / f"{design.name}.{suffix}.v")
     print(f"Final netlist: {final_v}")
 
     print("Running DRC / STA / IR Drop ...")

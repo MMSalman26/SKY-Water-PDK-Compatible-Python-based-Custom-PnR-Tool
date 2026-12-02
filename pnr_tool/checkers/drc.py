@@ -657,6 +657,7 @@ def _rect_short_spacing(
     same_net_scale: float,
 ) -> List[dict]:
     out: List[dict] = []
+    by_net: Optional[Dict[str, List[BBox]]] = None
     expand = max(min_sp, 0.0)
     nat = _native_pairs(rects, expand)
     if nat is not None:
@@ -691,6 +692,13 @@ def _rect_short_spacing(
             continue
         req = min_sp * same_net_scale if same else min_sp
         if gap + 1e-12 < req:
+            if same:
+                if by_net is None:
+                    by_net = defaultdict(list)
+                    for r in rects:
+                        by_net[r.net].append(r.bbox)
+                if _gap_filled(a.bbox, b.bbox, by_net[a.net]):
+                    continue  # one merged polygon: the gap is metal of the same net
             out.append(
                 _hit(
                     "spacing",
@@ -701,9 +709,27 @@ def _rect_short_spacing(
                     distance=gap,
                     required=req,
                     same_net=same,
+                    bbox_a=a.bbox,
+                    bbox_b=b.bbox,
                 )
             )
     return out
+
+
+def _gap_filled(a: BBox, b: BBox, same: List[BBox]) -> bool:
+    """True when one same-net rect covers the whole gap between ``a`` and ``b``
+    (e.g. two via pads joined by a wire as wide as the pads)."""
+    gx0, gx1 = min(a[2], b[2]), max(a[0], b[0])
+    gy0, gy1 = min(a[3], b[3]), max(a[1], b[1])
+    if gx0 > gx1:  # projections overlap in x: gap spans the shared x range
+        gx0, gx1 = max(a[0], b[0]), min(a[2], b[2])
+    if gy0 > gy1:
+        gy0, gy1 = max(a[1], b[1]), min(a[3], b[3])
+    eps = 1e-9
+    for r in same:
+        if r[0] <= gx0 + eps and r[2] >= gx1 - eps and r[1] <= gy0 + eps and r[3] >= gy1 - eps:
+            return True
+    return False
 
 
 def _classify_native(rects, nat, min_sp: float, same_net_scale: float):
