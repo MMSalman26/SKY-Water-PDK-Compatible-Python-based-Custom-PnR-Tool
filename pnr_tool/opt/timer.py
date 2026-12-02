@@ -24,6 +24,7 @@ from pnr_tool.checkers.sdc import (
     multicycle_offset,
     port_input_delay_ns,
     port_output_delay_ns,
+    with_default_io_delays,
 )
 from pnr_tool.design.object import DesignObject
 from pnr_tool.opt.cells import CellLib
@@ -142,6 +143,7 @@ class Timer:
                 period = float(clk["period_ns"])
                 break
         self.period = period
+        self.sdc = with_default_io_delays(self.sdc, config, period)
         unc = self.sdc.get("uncertainty_ns")
         self.uncertainty = float(unc if unc is not None else sta_cfg.get("uncertainty_ns", 0.05))
         self.setup_fb = float(sta_cfg.get("setup_ns", 0.05))
@@ -537,7 +539,7 @@ class Timer:
             rq = period - od - self.setup_fb - self.uncertainty + multicycle_offset(sdc, lfl, pname, "setup", period)
             req[k] = [rq, rq]
             setup[k] = rq - max(arr_max[k])
-            hr = od + self.hold_fb - multicycle_offset(sdc, lfl, pname, "hold", period)
+            hr = self.hold_fb - od - multicycle_offset(sdc, lfl, pname, "hold", period)
             hold_req[k] = hr
             hold[k] = min(arr_min[k]) - hr
         self.setup_slack, self.hold_slack, self.hold_req = setup, hold, hold_req

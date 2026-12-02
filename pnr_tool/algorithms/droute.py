@@ -66,11 +66,17 @@ DEFAULTS: Dict[str, Any] = {
     "hist_inc": 1.0,
     "pres0": 2.0,
     "pres_mult": 1.3,
-    "max_iters": 40,
+    "max_iters": 80,
     "margin0_um": 4.0,
     "margin1_um": 20.0,
     "max_access": 6,
-    "patience": 4,
+    "patience": 15,
+    # final DRC repair (repair_drc): passes, net orders tried per cluster,
+    # window margin, radius of neighbouring wires ripped up on a retry
+    "repair_passes": 5,
+    "repair_orders": 6,
+    "repair_margin_um": 3.0,
+    "repair_neighbour_um": 2.0,
 }
 
 
@@ -272,13 +278,31 @@ class _Blocker:
         self.resv = np.full(grid.N, -1, dtype=np.int32)
         self._xs = {s.name: grid.xs(s) for s in grid.layers}
         self._ys = {s.name: grid.ys(s) for s in grid.layers}
+        self._xl = {k: v.tolist() for k, v in self._xs.items()}
+        self._yl = {k: v.tolist() for k, v in self._ys.items()}
 
     def view(self, arr: np.ndarray, s: _LayerSpec) -> np.ndarray:
         return arr[s.off : s.off + s.ni * s.nj].reshape(s.nj, s.ni)
 
-    def _range(self, coords: np.ndarray, lo: float, hi: float) -> Tuple[int, int]:
-        a = int(np.searchsorted(coords, lo, side="right"))
-        b = int(np.searchsorted(coords, hi, side="left"))
+    @staticmethod
+    def _range(coords: List[float], lo: float, hi: float) -> Tuple[int, int]:
+        """Same as searchsorted(lo, 'right'), searchsorted(hi, 'left') on the
+        uniform track coordinates, without numpy call overhead."""
+        n = len(coords)
+        if n == 0:
+            return 0, 0
+        c0 = coords[0]
+        p = (coords[-1] - c0) / (n - 1) if n > 1 else 1.0
+        a = min(max(int((lo - c0) // p) + 1, 0), n)
+        while a > 0 and coords[a - 1] > lo:
+            a -= 1
+        while a < n and coords[a] <= lo:
+            a += 1
+        b = min(max(int(math.ceil((hi - c0) / p)), 0), n)
+        while b > 0 and coords[b - 1] >= hi:
+            b -= 1
+        while b < n and coords[b] < hi:
+            b += 1
         return a, b
 
     def block(self, layer: str, bb: BBox, net: int = -1, spacing: Optional[float] = None) -> None:
@@ -288,7 +312,7 @@ class _Blocker:
             return
         sp = s.sp if spacing is None else spacing
         sp = sp - _SAFETY if sp > 0 else 0.0
-        xs, ys = self._xs[layer], self._ys[layer]
+        xs, ys = self._xl[layer], self._yl[layer]
         fl = self.view(self.flags, s)
         rv = self.view(self.resv, s)
         hw = s.width * 0.5
@@ -450,6 +474,17 @@ class _PyKernel:
             c += self.pres * self.pen * conf
         return c
 
+    def _mark_via(self, net: int, n: int) -> None:
+        if self.mark[n] & 1:
+            return
+        self.mark[n] |= 1
+        self.vocc[n] += 1
+        R = self.routes[net]
+        for k in range(len(R["nodes"]) - 1, -1, -1):
+            if R["nodes"][k] == n:
+                R["via"][k] = 1
+                break
+
     def add_usage(self, net: int, n: int, via: bool) -> None:
         R = self.routes[net]
         if not self.mine(n):
@@ -457,13 +492,18 @@ class _PyKernel:
             self.occ[n] += 1
             R["nodes"].append(n)
             R["via"].append(0)
-        if via and not (self.mark[n] & 1):
-            self.mark[n] |= 1
-            self.vocc[n] += 1
-            for k in range(len(R["nodes"]) - 1, -1, -1):
-                if R["nodes"][k] == n:
-                    R["via"][k] = 1
-                    break
+        if via:
+            self._mark_via(net, n)
+        # the same net on the layer directly above/below at this point gets a
+        # cut in the extracted geometry: account both nodes as via pads
+        l = self.layer_of(n)
+        i, j = self.base_ij(n, l)
+        for l2 in (l - 1, l + 1):
+            if 0 <= l2 < len(self.L):
+                m = self.node_at(l2, i, j)
+                if m >= 0 and self.mine(m):
+                    self._mark_via(net, n)
+                    self._mark_via(net, m)
 
     def rip(self, net: int) -> None:
         R = self.routes[net]
@@ -511,6 +551,26 @@ class _PyKernel:
                 owner[n] = -1
         return [net for net in order if bad[net]]
 
+    def add_neighbours(self, order, cnodes, rad: int, cnets: List[int]) -> None:
+        """Stagnation breaker: also rip nets with wiring within ``rad`` base steps of a conflict."""
+        near = set()
+        for n in cnodes:
+            l = self.layer_of(n)
+            i, j = self.base_ij(n, l)
+            for dj in range(-rad, rad + 1):
+                for di in range(-rad, rad + 1):
+                    near.add((i + di, j + dj))
+        inn = set(cnets)
+        for net in order:
+            if net in inn:
+                continue
+            for n in self.routes[net]["nodes"]:
+                l = self.layer_of(n)
+                if self.base_ij(n, l) in near:
+                    inn.add(net)
+                    cnets.append(net)
+                    break
+
     def conflicts(self, order):
         cn: List[int] = []
         nets = self.find_conflicts(order, cn)
@@ -549,6 +609,8 @@ class _PyKernel:
             for n in cnodes:
                 self.hist[n] += self.hist_inc
             self.pres *= self.pres_mult
+            if stall > 0:
+                self.add_neighbours(order, cnodes, min(2 * stall, 8), cnets)
             cnets.sort(key=lambda a: rank[a])
             for n in cnets:
                 self.rip(n)
@@ -793,7 +855,18 @@ class _PyKernel:
             ti0, ti1, tj0, tj1 = self.bbox_of(T, [self.nx, -1, self.ny, -1])
             si0, si1, sj0, sj1 = ti0, ti1, tj0, tj1
             if tree_empty:
-                src = list(P[first])
+                # the first pin's access node pays its own occupancy (via pad
+                # spacing to other nets' access vias, history, soft reserves)
+                fvia = bool(self.pin_via[net][first])
+                src = []
+                for n0, c0 in P[first]:
+                    l0 = self.layer_of(n0)
+                    i0, j0 = self.base_ij(n0, l0)
+                    c = self.node_cost(n0, l0, i0, j0, fvia, net)
+                    if c < math.inf:
+                        src.append((n0, c0 + c))
+                if not src:
+                    src = list(P[first])
                 si0, si1, sj0, sj1 = self.bbox_of(src, [si0, si1, sj0, sj1])
             else:
                 src = []
@@ -929,6 +1002,11 @@ class _ShapeHash:
 # Router
 # ---------------------------------------------------------------------------
 
+# via pads of fixed nets, memoised across windowed repair jobs (see _Job._fixed_pads)
+_PAD_CACHE: Dict[str, Tuple[List[dict], int, List[Tuple[str, BBox]]]] = {}
+_BOX_CACHE: Dict[str, Tuple[List[dict], int, List[BBox]]] = {}
+
+
 def _dcfg(config: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(DEFAULTS)
     out.update(((config.get("routing") or {}).get("detail")) or {})
@@ -943,8 +1021,10 @@ class _Job:
     """All state of one detailed-routing run (full or incremental)."""
 
     def __init__(self, design: DesignObject, config: Dict[str, Any], nets: List[str],
-                 fixed: Dict[str, List[dict]], force_python: bool = False) -> None:
+                 fixed: Dict[str, List[dict]], force_python: bool = False,
+                 window: Optional[BBox] = None) -> None:
         self.design = design
+        self.window = window
         self.config = config
         self.dcfg = _dcfg(config)
         self.grid = RouteGrid(design, self.dcfg)
@@ -953,6 +1033,31 @@ class _Job:
         self.fixed = fixed
         self.force_python = force_python
         self.stats: Dict[str, Any] = {}
+
+    def _in_win(self, bb: BBox, halo: float = 2.0) -> bool:
+        w = self.window
+        return w is None or not (bb[2] < w[0] - halo or bb[0] > w[2] + halo or bb[3] < w[1] - halo or bb[1] > w[3] + halo)
+
+    def _inst_in_win(self, inst: str) -> bool:
+        if self.window is None:
+            return True
+        pl = self.design.instances.get(inst) or {}
+        x, y = float(pl.get("x", 0.0)), float(pl.get("y", 0.0))
+        return self._in_win((x, y, x + float(pl.get("width", 0.0)), y + float(pl.get("height", 0.0))))
+
+    def _seal_window(self, flags: np.ndarray) -> None:
+        """Windowed (repair) runs: nodes outside the window are not routable."""
+        if self.window is None:
+            return
+        g = self.grid
+        w = self.window
+        for s in g.layers:
+            xs, ys = g.xs(s), g.ys(s)
+            outx = (xs < w[0]) | (xs > w[2])
+            outy = (ys < w[1]) | (ys > w[3])
+            v = flags[s.off : s.off + s.ni * s.nj].reshape(s.nj, s.ni)
+            v[outy, :] |= F_WIRE_HARD | F_VIA_HARD
+            v[:, outx] |= F_WIRE_HARD | F_VIA_HARD
 
     # -- obstacles -------------------------------------------------------
     def _obstacles(self, blk: _Blocker, strict: bool) -> None:
@@ -965,16 +1070,23 @@ class _Job:
             layer = str(seg.get("layer", ""))
             if layer not in names:
                 continue
+            if self.window is not None:
+                x0, x1 = sorted((float(seg["x1"]), float(seg["x2"])))
+                y0, y1 = sorted((float(seg["y1"]), float(seg["y2"])))
+                if not self._in_win((x0, y0, x1, y1), halo=4.0):
+                    continue
             w = max(float(seg.get("width_um") or 0.0), _width(tech, layer))
             blk.block(layer, inflate_segment(seg, w))
         design = self.design
         for inst in design.instances:
+            if not self._inst_in_win(inst):
+                continue
             for layer, bb in _cell_rects(design, inst, "obs"):
                 if layer in names:
                     blk.block(layer, bb, -1, None if strict else 0.0)
         # pin metal on routing layers: reserved for its net, else blocked
         for inst, info in design.cells.items():
-            if inst not in design.instances:
+            if inst not in design.instances or not self._inst_in_win(inst):
                 continue
             ctype = info.get("cell_type", "")
             lib = (design.library.get("cells") or {}).get(ctype, {})
@@ -1001,25 +1113,69 @@ class _Job:
             class _Shim:
                 pass
 
+            fixed = self.fixed
+            if self.window is not None:
+                fixed = {}
+                for net, segs in self.fixed.items():
+                    hit = _BOX_CACHE.get(net)
+                    if hit is None or hit[0] is not segs or hit[1] != len(segs):
+                        boxes = []
+                        for seg in segs:
+                            x0, x1 = sorted((float(seg["x1"]), float(seg["x2"])))
+                            y0, y1 = sorted((float(seg["y1"]), float(seg["y2"])))
+                            boxes.append((x0, y0, x1, y1))
+                        hit = _BOX_CACHE[net] = (segs, len(segs), boxes)
+                    if any(self._in_win(b) for b in hit[2]):
+                        fixed[net] = segs
             shim = _Shim()
-            shim.routing = self.fixed
+            shim.routing = fixed
             shim.tech = tech
-            for net, segs in self.fixed.items():
+            for net, segs in fixed.items():
                 for seg in segs:
                     layer = str(seg.get("layer"))
                     if layer in names:
                         w = float(seg.get("width_um") or _width(tech, layer))
                         blk.block(layer, inflate_segment(seg, w, extend=True))
+            for pad in self._fixed_pads(fixed, tech):
+                if pad[0] in names:
+                    blk.block(pad[0], pad[1])
+
+    def _fixed_pads(self, fixed: Dict[str, List[dict]], tech: dict) -> List[Tuple[str, BBox]]:
+        """Via pads of the fixed nets; per-net results are memoised while a
+        net's segment list is unchanged (repair runs re-use most of them)."""
+        from pnr_tool.checkers.drc import _infer_vias, _via_pads
+
+        class _Shim:
+            pass
+
+        out: List[Tuple[str, BBox]] = []
+        todo: Dict[str, List[dict]] = {}
+        for net, segs in fixed.items():
+            hit = _PAD_CACHE.get(net)
+            if hit is not None and hit[0] is segs and hit[1] == len(segs):
+                out.extend(hit[2])
+            else:
+                todo[net] = segs
+        if todo:
+            shim = _Shim()
+            shim.routing = todo
+            shim.tech = tech
+            per: Dict[str, List[Tuple[str, BBox]]] = defaultdict(list)
             for pad in _via_pads(_infer_vias(shim, tech), tech):
-                if pad.layer in names:
-                    blk.block(pad.layer, pad.bbox)
+                per[pad.net].append((pad.layer, pad.bbox))
+            for net, segs in todo.items():
+                pads = per.get(net, [])
+                if self.window is not None:  # memoise only in repair runs
+                    _PAD_CACHE[net] = (segs, len(segs), pads)
+                out.extend(pads)
+        return out
 
     # -- pin access ------------------------------------------------------
     def _li1_hash(self) -> _ShapeHash:
         hsh = _ShapeHash(2.0)
         design = self.design
         for inst, info in design.cells.items():
-            if inst not in design.instances:
+            if inst not in design.instances or not self._inst_in_win(inst):
                 continue
             ctype = info.get("cell_type", "")
             lib = (design.library.get("cells") or {}).get(ctype, {})
@@ -1204,6 +1360,8 @@ class _Job:
         blk_o = _Blocker(g)
         self._obstacles(blk_o, strict=False)
         flags_s, flags_o = blk.flags, blk_o.flags
+        self._seal_window(flags_s)
+        self._seal_window(flags_o)
         li1 = self._li1_hash()
 
         pins_all: List[List[List[Tuple[int, float]]]] = []
@@ -1263,17 +1421,20 @@ class _Job:
             elif blk.resv[n] == nid:
                 flags_s[n] |= F_SOFT_RESV
 
-        kern, native = _make_kernel(g, self.force_python)
-        kern.set_flags(flags_s, blk.resv)
-        ww = dict(self.dcfg.get("wrong_way") or {})
-        kern.set_wrong_way([float(ww.get(s.name, 0.0)) for s in g.layers])
-        kern.set_verbose(bool(self.dcfg.get("verbose", True)))
-        kern.set_patience(int(self.dcfg.get("patience", 4)))
         d = self.dcfg
-        kern.set_params(float(d["via_cost"]), float(d["pen_unit"]), float(d["pin_pen"]), float(d["hist_inc"]),
-                        float(d["pres0"]), float(d["pres_mult"]), int(d["max_iters"]),
-                        float(d["margin0_um"]), float(d["margin1_um"]))
-        kern.set_nets(pins_all, pin_via)
+        ww = dict(d.get("wrong_way") or {})
+
+        def make():
+            k, nat = _make_kernel(g, self.force_python)
+            k.set_flags(flags_s, blk.resv)
+            k.set_wrong_way([float(ww.get(s.name, 0.0)) for s in g.layers])
+            k.set_verbose(bool(d.get("verbose", True)))
+            k.set_patience(int(d.get("patience", 4)))
+            k.set_params(float(d["via_cost"]), float(d["pen_unit"]), float(d["pin_pen"]), float(d["hist_inc"]),
+                         float(d["pres0"]), float(d["pres_mult"]), int(d["max_iters"]),
+                         float(d["margin0_um"]), float(d["margin1_um"]))
+            k.set_nets(pins_all, pin_via)
+            return k, nat
 
         def span(nid: int) -> Tuple[float, int, str]:
             xs, ys = [], []
@@ -1285,9 +1446,24 @@ class _Job:
             hp = (max(xs) - min(xs) + max(ys) - min(ys)) if xs else 0.0
             return (hp, len(xs), self.nets[nid])
 
-        order = sorted(range(len(self.nets)), key=span)
-        history = kern.route(order)
-        cnets, cnodes = kern.conflicts(order)
+        base = sorted(range(len(self.nets)), key=span)
+        # repair runs try several net orders on the same obstacles: a
+        # different order breaks first-come pin-access deadlocks
+        seeds = [int(v) for v in (d.get("order_seeds") or [d.get("order_seed", 0) or 0])]
+        best = None
+        for seed in seeds:
+            order = list(base)
+            if seed:
+                rng = np.random.default_rng(seed)
+                order = [base[k] for k in rng.permutation(len(base))]
+            kern, native = make()
+            history = kern.route(order)
+            cnets, cnodes = kern.conflicts(order)
+            if best is None or len(cnets) < len(best[1]):
+                best = (kern, cnets, cnodes, history, native)
+            if not cnets:
+                break
+        kern, cnets, cnodes, history, native = best
         self.stats = {
             "native": native,
             "grid": {"nx": g.nx, "ny": g.ny, "nodes": int(g.N), "dx_um": g.dx, "dy_um": g.dy},
@@ -1474,7 +1650,7 @@ class DetailedRouter(RoutingAlgorithm):
 
 
 def route_nets(design: DesignObject, config: Dict[str, Any], nets: Iterable[str],
-               force_python: bool = False) -> Dict[str, List[dict]]:
+               force_python: bool = False, window: Optional[BBox] = None) -> Dict[str, List[dict]]:
     """Incremental (ECO) detailed routing.
 
     Re-routes only ``nets``; every other net keeps its geometry and is treated
@@ -1487,7 +1663,7 @@ def route_nets(design: DesignObject, config: Dict[str, Any], nets: Iterable[str]
     routing = {n: s for n, s in (design.routing or {}).items() if n in design.nets}
     fixed = {n: s for n, s in routing.items() if n not in set(want)}
     targets = [n for n in want if len(design.nets[n].get("pins") or []) >= 2]
-    job = _Job(design, config, targets, fixed=fixed, force_python=force_python)
+    job = _Job(design, config, targets, fixed=fixed, force_python=force_python, window=window)
     new = job.run()
     for n in want:
         routing.pop(n, None)
@@ -1495,3 +1671,161 @@ def route_nets(design: DesignObject, config: Dict[str, Any], nets: Iterable[str]
     design.routing = routing
     _publish_meta(design, job)
     return routing
+
+
+def _net_bbox(design: DesignObject, net: str) -> Optional[BBox]:
+    from pnr_tool.algorithms.pins import instance_pin_xy
+
+    xs: List[float] = []
+    ys: List[float] = []
+    for seg in (design.routing or {}).get(net) or []:
+        xs += [float(seg["x1"]), float(seg["x2"])]
+        ys += [float(seg["y1"]), float(seg["y2"])]
+    for inst, pin in (design.nets.get(net) or {}).get("pins") or []:
+        xy = instance_pin_xy(design, str(inst), str(pin))
+        if xy is not None:
+            xs.append(xy[0])
+            ys.append(xy[1])
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _nets_near(design: DesignObject, spots: List[BBox], r: float) -> Set[str]:
+    out: Set[str] = set()
+    boxes = [(b[0] - r, b[1] - r, b[2] + r, b[3] + r) for b in spots]
+    for net, segs in (design.routing or {}).items():
+        for seg in segs:
+            x0, x1 = sorted((float(seg["x1"]), float(seg["x2"])))
+            y0, y1 = sorted((float(seg["y1"]), float(seg["y2"])))
+            if any(x1 >= b[0] and x0 <= b[2] and y1 >= b[1] and y0 <= b[3] for b in boxes):
+                out.add(net)
+                break
+    return {n for n in out if n in design.nets and len(design.nets[n].get("pins") or []) >= 2}
+
+
+def repair_drc(design: DesignObject, config: Dict[str, Any], max_passes: Optional[int] = None) -> Dict[str, Any]:
+    """Final DRC repair (ECO clean-up, Innovus ``ecoRoute -fix_drc`` analogue).
+
+    Runs the DRC checker, groups the violations into clusters of nets that
+    hit each other, and rips up and re-routes each cluster inside a window
+    around it with every other wire fixed. Keeps the best routing seen and
+    stops when clean or when a pass no longer helps. Returns a summary; the
+    last DRC result is kept in ``summary["drc"]`` so the caller can reuse it.
+    """
+    from pnr_tool.checkers.drc import run_drc
+
+    dcfg = _dcfg(config)
+    passes = int(dcfg.get("repair_passes", 4) if max_passes is None else max_passes)
+    margin = float(dcfg.get("repair_margin_um", 3.0))
+    neigh_r = float(dcfg.get("repair_neighbour_um", 1.5))
+    meta_keep = dict(design.meta.get("detail_route") or {})
+    fb_keep = list(design.meta.get("routing_fallbacks") or [])
+    ovf_keep = design.meta.get("routing_overflow_total")
+    rcfg = dict(config)
+    rcfg["routing"] = dict(config.get("routing") or {})
+    rcfg["routing"]["detail"] = dict(dcfg, verbose=False)
+
+    def nets_of(v: dict) -> List[str]:
+        return [str(v[k]) for k in ("net_a", "net_b", "net") if v.get(k) and str(v[k]) in design.nets]
+
+    dc = dict(config)
+    dc["drc"] = dict(config.get("drc") or {})
+    dc["drc"]["max_report"] = max(int(dc["drc"].get("max_report", 200)), 100000)
+    summary: Dict[str, Any] = {"passes": 0, "history": []}
+    _PAD_CACHE.clear()
+    _BOX_CACHE.clear()
+    drc = run_drc(design, dc)
+    best = (int(drc.get("violation_count_all", 0)), dict(design.routing or {}), drc)
+    summary["history"].append(best[0])
+    stall = 0
+    for _p in range(passes):
+        viols = drc.get("violations") or []
+        if not viols or best[0] == 0:
+            break
+        if len(viols) < int(drc.get("violation_count_all", 0)):
+            break  # report truncated: too many to repair locally
+        # clusters: union-find over nets that violate against each other
+        parent: Dict[str, str] = {}
+
+        def find(a: str) -> str:
+            while parent.setdefault(a, a) != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        for v in viols:
+            ns = nets_of(v)
+            for n in ns:
+                find(n)
+            for a, b in zip(ns, ns[1:]):
+                parent[find(a)] = find(b)
+        groups: Dict[str, List[str]] = defaultdict(list)
+        for n in parent:
+            groups[find(n)].append(n)
+        spots: Dict[str, List[BBox]] = defaultdict(list)
+        for v in viols:
+            ns = nets_of(v)
+            if not ns:
+                continue
+            for key in ("bbox_a", "bbox_b", "segment", "bbox"):
+                bb = v.get(key)
+                if bb and len(bb) == 4:
+                    spots[find(ns[0])].append(tuple(float(c) for c in bb))
+        if not groups:
+            break
+        summary["passes"] += 1
+        tries = int(dcfg.get("repair_orders", 6))
+        todo = dict(groups)
+        for esc in range(int(dcfg.get("repair_escalations", 3))):
+            # escalate clusters the router could not clear: more room, and the
+            # wires walling in the conflict spots are ripped up too
+            left: Dict[str, List[str]] = {}
+            for root, members in todo.items():
+                mem = set(members)
+                if esc > 0 and spots.get(root):
+                    mem |= _nets_near(design, spots[root], neigh_r * esc)
+                boxes = [b for b in (_net_bbox(design, n) for n in mem) if b is not None]
+                if not boxes:
+                    continue
+                m = margin * (1 + esc + stall)
+                win = (min(b[0] for b in boxes) - m, min(b[1] for b in boxes) - m,
+                       max(b[2] for b in boxes) + m, max(b[3] for b in boxes) + m)
+                rcfg["routing"]["detail"]["order_seeds"] = [0] + [1000 * (_p + 1) + 100 * esc + t for t in range(1, tries)]
+                try:
+                    route_nets(design, rcfg, sorted(mem), window=win)
+                except Exception as exc:  # pragma: no cover - defensive
+                    summary.setdefault("errors", []).append(repr(exc))
+                    continue
+                st = design.meta.get("detail_route") or {}
+                if (int(st.get("conflict_net_count", 0)) or design.meta.get("routing_fallbacks")
+                        or st.get("no_access_pins")):
+                    left[root] = members
+            summary["escalations"] = summary.get("escalations", 0) + (1 if esc else 0)
+            todo = left
+            if not todo:
+                break
+        drc = run_drc(design, dc)
+        cnt = int(drc.get("violation_count_all", 0))
+        summary["history"].append(cnt)
+        if cnt < best[0]:
+            best = (cnt, dict(design.routing), drc)
+            stall = 0
+        else:
+            design.routing = dict(best[1])
+            drc = best[2]
+            stall += 1
+            if stall >= 3:
+                break
+    _PAD_CACHE.clear()
+    _BOX_CACHE.clear()
+    design.routing = dict(best[1])
+    design.meta["detail_route"] = meta_keep
+    still_open = {str(v.get("net")) for v in (best[2].get("violations") or []) if v.get("type") == "open"}
+    design.meta["routing_fallbacks"] = [n for n in fb_keep if n in still_open]
+    if ovf_keep is not None:
+        design.meta["routing_overflow_total"] = ovf_keep
+    design.meta["detail_route"]["repair"] = {k: v for k, v in summary.items()}
+    summary["drc"] = best[2]
+    summary["violations"] = best[0]
+    return summary

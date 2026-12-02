@@ -18,6 +18,7 @@ sta:
   rc_max_scale: 1.08      # late/max interconnect (setup)
   wire_model: tree_elmore # tree_elmore | lumped_elmore | d2m
   sdc_file: null          # optional OpenLane-style SDC (create_clock, I/O, false/MCP)
+  io_delay_fraction: null # OpenLane IO_PCT: default input/output delay = fraction x period (max+min); null = 0
   write_spef: true        # reduced SPEF dump for OpenSTA correlation
 
 # DRC (width-aware metal/via QoR; gcell shorts reported separately)
@@ -151,6 +152,9 @@ opt:
   net_weight_max: 4.0
   estimate_layer: met2       # RC layer for pre-route wire estimates
   estimate_detour: 1.35      # pre-route MST length x this ~ routed length (calibrated on PicoRV32)
+  replace_after_opt: true    # re-run global placement when post-place opt added many cells (no hot spots)
+  replace_min_cells: 50      # ... at least this many new cells
+  replace_min_fraction: 0.01 # ... and at least this fraction of all cells
 
 # Tapcell insertion (no fillers)
 tap:

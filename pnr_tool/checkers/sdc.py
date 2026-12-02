@@ -119,7 +119,25 @@ def load_sdc(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def with_default_io_delays(sdc: Dict[str, Any], config: Dict[str, Any], clock_period_ns: float) -> Dict[str, Any]:
+    """Add OpenLane-style default I/O delays (``sta.io_delay_fraction`` x period).
+
+    OpenLane's base SDC constrains every non-clock input and output with
+    ``IO_PCT`` (default 20 %) of the clock period, for both max and min
+    analysis. Ports an SDC constrains explicitly keep their own value.
+    """
+    frac = (config.get("sta", {}) or {}).get("io_delay_fraction")
+    if frac is None or not clock_period_ns:
+        return sdc
+    out = dict(sdc)
+    v = float(frac) * float(clock_period_ns)
+    out.setdefault("default_input_delay_ns", v)
+    out.setdefault("default_output_delay_ns", v)
+    return out
+
+
 def port_input_delay_ns(sdc: Dict[str, Any], port: str, default: float = 0.0) -> float:
+    default = float(sdc.get("default_input_delay_ns", default))
     best = None
     for d in sdc.get("input_delays") or []:
         if _name_match(port, d.get("ports") or []):
@@ -129,6 +147,7 @@ def port_input_delay_ns(sdc: Dict[str, Any], port: str, default: float = 0.0) ->
 
 
 def port_output_delay_ns(sdc: Dict[str, Any], port: str, default: float = 0.0) -> float:
+    default = float(sdc.get("default_output_delay_ns", default))
     best = None
     for d in sdc.get("output_delays") or []:
         if _name_match(port, d.get("ports") or []):
@@ -185,13 +204,60 @@ def _parse_create_clock(line: str) -> Dict[str, Any]:
 
 
 def _parse_io_delay(line: str, kind: str) -> Dict[str, Any]:
-    delay = _nth_number(line, 0)
+    delay = _delay_value(line)
     return {
         "kind": kind,
         "delay_ns": float(delay) if delay is not None else 0.0,
         "clock": _flag_value(line, "-clock"),
         "ports": _collect_get_ports(line) or _collect_get_pins(line),
     }
+
+
+def _delay_value(line: str) -> Optional[float]:
+    """The delay operand of set_input/output_delay: a number or ``[expr {a * b}]``."""
+    body = re.sub(r"\[\s*get_\w+[^\]]*\]", " ", line)  # drop object lists (names hold digits)
+    m = re.search(r"\[\s*expr\s*\{?([-+*/().\d\s]+)\}?\s*\]", body)
+    if m:
+        return _arith(m.group(1))
+    toks = body.split()
+    skip_next = False
+    for t in toks[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if t in ("-clock", "-reference_pin", "-clock_fall"):
+            skip_next = t != "-clock_fall"
+            continue
+        if t.startswith("-"):
+            continue
+        try:
+            return float(t)
+        except ValueError:
+            continue
+    return None
+
+
+def _arith(expr: str) -> Optional[float]:
+    """Evaluate ``+ - * /`` arithmetic on numbers (Tcl ``expr`` subset), no eval."""
+    import ast
+    import operator as op
+
+    ops = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv}
+
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return float(n.value)
+        if isinstance(n, ast.BinOp) and type(n.op) in ops:
+            return ops[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            v = ev(n.operand)
+            return -v if isinstance(n.op, ast.USub) else v
+        raise ValueError(expr)
+
+    try:
+        return ev(ast.parse(expr.strip(), mode="eval").body)
+    except Exception:
+        return None
 
 
 def _parse_from_to(line: str) -> Dict[str, Any]:
@@ -233,9 +299,19 @@ def _collect_after(line: str, flag: str) -> List[str]:
     return names
 
 
+def _strip_name(p: str) -> str:
+    """Drop Tcl braces/quotes and unbalanced brackets; keep bus indices (``a[3]``)."""
+    p = p.strip().strip("{}\"")
+    while p.endswith("]") and p.count("]") > p.count("["):
+        p = p[:-1]
+    while p.startswith("[") and p.count("[") > p.count("]"):
+        p = p[1:]
+    return p.strip("{}\"")
+
+
 def _split_names(raw: str) -> List[str]:
-    parts = re.split(r"[\s,]+", raw.strip().strip("{}[]\""))
-    return [p.strip() for p in parts if p.strip() and not p.startswith("-")]
+    parts = (_strip_name(p) for p in re.split(r"[\s,]+", raw.strip()))
+    return [p for p in parts if p and not p.startswith("-")]
 
 
 def _name_match(name: str, patterns: Sequence[str]) -> bool:

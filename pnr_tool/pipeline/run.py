@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from pathlib import Path
@@ -70,6 +71,33 @@ def _print_opt(summ: Dict[str, Any]) -> None:
         f"hold WNS {a.get('hold_wns_ns')} -> {b.get('hold_wns_ns')} ns "
         f"({summ.get('runtime_s')} s)"
     )
+
+
+def _needs_replace(summ: Dict[str, Any], config: Dict[str, Any]) -> bool:
+    """Re-place after post-place optimization when it added enough new cells."""
+    ocfg = config.get("opt", {}) or {}
+    if summ.get("skipped") or not bool(ocfg.get("replace_after_opt", True)):
+        return False
+    added = int((summ.get("restructure") or {}).get("cells_added", 0))
+    added += int((summ.get("design_rules") or {}).get("drv_buffers", 0))
+    added += int((summ.get("setup") or {}).get("buffers", 0))
+    cells = max(1, int(summ.get("cells", 1)))
+    return added >= int(ocfg.get("replace_min_cells", 50)) and added >= float(ocfg.get("replace_min_fraction", 0.01)) * cells
+
+
+def _repair_routes(design: DesignObject, config: Dict[str, Any], timing_s: Dict[str, float]) -> None:
+    """Final DRC repair of the detailed routes (after the post-route ECO)."""
+    if not (design.meta.get("detail_route") or {}).get("grid"):
+        return  # not routed by the detailed router
+    from pnr_tool.algorithms.droute import repair_drc
+
+    t0 = time.perf_counter()
+    summ = repair_drc(design, config)
+    validate_routing(design.routing)
+    timing_s["routing"] += time.perf_counter() - t0
+    hist = summ.get("history") or []
+    if len(hist) > 1:
+        print(f"DRC repair: {hist[0]} -> {summ.get('violations')} violation(s) in {summ.get('passes')} pass(es)")
 
 
 def eco_route(design: DesignObject, config: Dict[str, Any], router: RoutingAlgorithm, nets) -> Dict[str, Any]:
@@ -295,6 +323,30 @@ def run_pipeline(
         mem.sample()
         validate_instances(design.instances, design.die_area)
         _print_opt(summ)
+        if _needs_replace(summ, config):
+            # Incremental re-placement (Innovus place_opt / OpenROAD gpl after
+            # repair_design analogue): the optimizer drops new cells on the
+            # nearest free sites next to their sinks, which piles restructured
+            # chains into one hot spot. Re-run the global placer on the
+            # optimized netlist (keeping the I/O sides and the timing weights),
+            # then repair the design rules on the new wire lengths.
+            t0 = time.perf_counter()
+            die_before_rp = tuple(float(v) for v in design.die_area)
+            instances = placer.execute(design, config)
+            validate_instances(instances, design.die_area)
+            design.instances = instances
+            assign_port_positions(design)
+            if tuple(float(v) for v in design.die_area) != die_before_rp:
+                plan_power(design, config)
+            design.meta.setdefault("opt", {})["post_place_initial"] = summ
+            rp_cfg = copy.deepcopy(config)
+            rp_cfg.setdefault("opt", {})["restructure"] = False
+            summ = optimize(design, rp_cfg, "post_place", clock_period_ns)
+            design.meta["opt"]["post_place"]["replaced"] = True
+            timing_s["placement"] += time.perf_counter() - t0
+            validate_instances(design.instances, design.die_area)
+            print(f"Re-placement after optimization ({placement_id}): {len(instances)} instances")
+            _print_opt(summ)
         design.meta["completed_stage"] = "opt_place"
         if ckpt_enabled:
             design.checkpoint(ckpt_dir, "opt_place")
@@ -411,6 +463,7 @@ def run_pipeline(
             validate_routing(design.routing)
             timing_s["routing"] += time.perf_counter() - t0
             print(f"ECO routing: {len(eco)} changed net(s) re-routed")
+        _repair_routes(design, config, timing_s)
         mem.sample()
         validate_instances(design.instances, design.die_area)
         design.meta["completed_stage"] = "opt_route"
@@ -419,8 +472,10 @@ def run_pipeline(
         write_layout_view(design, "routing", out_dir, config)
         stage = "opt_route"
 
-    # Final netlist: includes optimizer edits (resized / inserted / restructured cells)
-    final_v = write_verilog(design, out_dir / f"{design.name}.final.v")
+    # Final netlist: includes optimizer edits (resized / inserted / restructured
+    # cells); after routing it is the routed (post-route ECO + DRC repair) netlist
+    suffix = "routed" if design.routing else "final"
+    final_v = write_verilog(design, out_dir / f"{design.name}.{suffix}.v")
     print(f"Final netlist: {final_v}")
 
     print("Running DRC / STA / IR Drop ...")
