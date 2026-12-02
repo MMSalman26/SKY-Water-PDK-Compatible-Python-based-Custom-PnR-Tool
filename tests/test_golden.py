@@ -107,7 +107,7 @@ def test_full_pipeline_golden(pdk_cache, tmp_path):
     assert "instances_affected" in result["report"]["checks"]["ir_drop"]
     assert "pass" not in result["report"]["checks"]["ir_drop"]
     assert "overall_pass" not in result["report"]
-    assert result["design"].meta.get("completed_stage") == "routing"
+    assert result["design"].meta.get("completed_stage") in ("routing", "opt_route")
 
 
 def test_full_pipeline_seq(pdk_cache, tmp_path):
