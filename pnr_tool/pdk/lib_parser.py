@@ -22,6 +22,13 @@ def _is_seq(cell_name: str, data: dict) -> bool:
     return False
 
 
+def _opt_float(val: Any) -> Optional[float]:
+    try:
+        return None if val is None else float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _pin_name(key: str) -> Optional[str]:
     if key.startswith("pin,"):
         return key.split(",", 1)[1]
@@ -109,6 +116,8 @@ def _parse_cell(cell_name: str, data: dict) -> Dict[str, Any]:
             "capacitance": float(val.get("capacitance", 0.0) or 0.0),
             "is_clock": bool(val.get("clock") is True or str(val.get("clock", "")).lower() == "true"),
             "function": val.get("function"),
+            "max_transition": _opt_float(val.get("max_transition")),
+            "max_capacitance": _opt_float(val.get("max_capacitance")),
             "timing_arcs": [],
         }
         for t in _extract_timing_tables(val):
@@ -147,6 +156,10 @@ def _parse_cell(cell_name: str, data: dict) -> Dict[str, Any]:
         "is_sequential": _is_seq(cell_name, data),
         "pins": pins,
     }
+    if data.get("cell_footprint"):
+        cell["footprint"] = str(data["cell_footprint"])
+    if str(data.get("dont_use", "")).lower() == "true":
+        cell["dont_use"] = True
     energy = _internal_energy_pj(data)
     if energy is not None:
         cell["internal_energy_pj"] = energy

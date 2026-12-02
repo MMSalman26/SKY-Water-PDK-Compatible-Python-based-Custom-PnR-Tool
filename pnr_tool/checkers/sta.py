@@ -815,7 +815,10 @@ def _find_launch_flop(
 ) -> Optional[str]:
     cur: Optional[PinKey] = pred.get(start)
     hops = 0
-    while cur is not None and hops < 64:
+    # Deep paths (a 64-bit ripple chain is >130 pins) must reach their real
+    # launch flop; stopping early made CRPR credit the capture flop's own
+    # latency. ``pred`` is acyclic, the bound only guards bad input.
+    while cur is not None and hops < 1_000_000:
         ci, cp = cur
         if ci in design.cells:
             cinfo = lib_cells.get(design.cells[ci]["cell_type"], {})
@@ -1450,6 +1453,8 @@ def run_sta(
                 "path_sense": worst.get("path_sense"),
             }
 
+    drv = _drv_checks(design, config, loads, slew, lib_ss) if _depth == 0 else {}
+
     corners_loaded = sorted(
         k for k, v in (design.library.get("corners") or {}).items() if v
     )
@@ -1490,7 +1495,74 @@ def run_sta(
             "hold_failing": sum(1 for s in hold_eps if s["slack_ns"] < 0),
         },
         "num_at_points": len(at_max),
+        "drv": drv,
         "false_path_reruns": fp_reruns,
         "false_path_unresolved": fp_unresolved,
         **({"_rows": setup_eps + hold_eps} if _depth > 0 else {}),
+    }
+
+
+def _drv_checks(
+    design: DesignObject,
+    config: Dict[str, Any],
+    loads: Dict[str, float],
+    slew: Dict[PinKey, float],
+    lib_ss: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Design-rule (DRV) checks: max_transition, max_capacitance, max_fanout.
+
+    Limits come from the ss liberty (``max_transition`` per pin, library
+    default 1.5 ns; ``max_capacitance`` per output pin). Slews are the worst
+    late slews the setup analysis propagated; loads are pin + wire caps.
+    """
+    sta_cfg = config.get("sta", {}) or {}
+    max_fo = sta_cfg.get("max_fanout")
+    if max_fo is None:
+        max_fo = (config.get("opt", {}) or {}).get("max_fanout")
+    defaults = design.library.get("defaults") or {}
+    default_tran = float(defaults.get("max_transition") or 1.5)
+    lib = design.library.get("cells", {})
+
+    def pin_info(inst: str, pin: str) -> dict:
+        ct = design.cells.get(inst, {}).get("cell_type", "")
+        return (lib_ss.get(ct) or lib.get(ct) or {}).get("pins", {}).get(pin, {}) or {}
+
+    slew_v: List[Dict[str, Any]] = []
+    worst_slew = 0.0
+    for (inst, pin), sv in slew.items():
+        if str(inst).startswith("PORT:") or inst not in design.cells:
+            continue
+        lim = pin_info(inst, pin).get("max_transition")
+        lim = float(lim) if lim is not None else default_tran
+        worst_slew = max(worst_slew, float(sv))
+        if sv > lim:
+            slew_v.append({"pin": f"{inst}/{pin}", "slew_ns": round(float(sv), 4), "limit_ns": lim})
+    cap_v: List[Dict[str, Any]] = []
+    fo_v: List[Dict[str, Any]] = []
+    worst_fo = 0
+    for net, ninfo in design.nets.items():
+        drv = ninfo.get("driver")
+        if not drv or str(drv[0]).startswith("PORT:") or drv[0] not in design.cells:
+            continue
+        fo = sum(1 for p in ninfo.get("pins", []) if tuple(p) != tuple(drv))
+        worst_fo = max(worst_fo, fo)
+        if max_fo is not None and fo > int(max_fo):
+            fo_v.append({"net": net, "fanout": fo, "limit": int(max_fo)})
+        mc = pin_info(drv[0], drv[1]).get("max_capacitance")
+        load = float(loads.get(net, 0.0))
+        if mc is not None and load > float(mc):
+            cap_v.append({"net": net, "load_pf": round(load, 5), "limit_pf": float(mc)})
+    slew_v.sort(key=lambda r: r["limit_ns"] - r["slew_ns"])
+    cap_v.sort(key=lambda r: r["limit_pf"] - r["load_pf"])
+    fo_v.sort(key=lambda r: -r["fanout"])
+    return {
+        "max_slew_violations": len(slew_v),
+        "max_cap_violations": len(cap_v),
+        "max_fanout_violations": len(fo_v),
+        "worst_slew_ns": round(worst_slew, 4),
+        "max_fanout": worst_fo,
+        "max_fanout_limit": None if max_fo is None else int(max_fo),
+        "slew": slew_v[:25],
+        "cap": cap_v[:25],
+        "fanout": fo_v[:25],
     }

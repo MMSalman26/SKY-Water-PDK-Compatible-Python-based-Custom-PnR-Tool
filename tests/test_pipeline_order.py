@@ -1,4 +1,4 @@
-"""OpenLane-order pipeline: power → place → tap → decap → cts → route."""
+"""OpenLane-order pipeline: power → place → opt → tap → cts → opt → decap → route → opt."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def test_power_place_tap_decap_stage_order(pdk_cache, tmp_path):
         layout_images=False,
     )
     design = result["design"]
-    assert design.meta.get("completed_stage") == "routing"
+    assert design.meta.get("completed_stage") == "opt_route"
     assert design.power_grid.get("segments")
     assert design.instances
     assert design.routing

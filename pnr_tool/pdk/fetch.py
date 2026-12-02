@@ -10,7 +10,10 @@ import urllib.request
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Union
 
+from concurrent.futures import ThreadPoolExecutor
+
 from pnr_tool.pdk.alu_cells import alu_cell_pairs, cell_folder
+from pnr_tool.pdk.hd_cells import family_variants, optimizer_cells
 
 # Base curated set + ALU logic cells (deduped, order-preserving)
 _BASE_CELLS: Sequence[tuple[str, str]] = (
@@ -75,11 +78,24 @@ def cell_pairs_from_stems(stems: Iterable[str]) -> List[tuple[str, str]]:
 
 def cells_for_fetch(
     extra_netlists: Optional[Sequence[Union[str, Path]]] = None,
+    sizing_variants: bool = True,
 ) -> List[tuple[str, str]]:
+    """Cells to download: curated set + netlist cells.
+
+    With ``sizing_variants`` every published drive strength of each used
+    family is added, plus the buffer / inverter / delay cells the timing
+    optimizer inserts (see ``hd_cells``).
+    """
     pairs = list(CURATED_CELLS)
     if extra_netlists:
         for nl in extra_netlists:
             pairs.extend(cell_pairs_from_stems(scan_netlist_cells(nl)))
+    if sizing_variants:
+        stems: List[str] = []
+        for _folder, stem in pairs:
+            stems.extend(family_variants(stem))
+        stems.extend(optimizer_cells())
+        pairs.extend(cell_pairs_from_stems(stems))
     return _dedupe_cells(pairs)
 
 SKY130_RAW = "https://raw.githubusercontent.com/google/skywater-pdk-libs-sky130_fd_sc_hd/main"
@@ -163,18 +179,29 @@ def fetch_pdk(
     print(f"Fetching PDK into {cache_dir} ({len(cells)} cells) ...")
 
     # Per-cell LEF + ff/ss/tt liberty JSON (ss/tt optional if unpublished)
+    jobs: List[tuple[str, Path, bool]] = []
     for folder, stem in cells:
         lef_rel = f"cells/{folder}/{stem}.lef"
         optional_lib = _is_optional_lib(stem)
-        dest_lef = cache_dir / "sky130_fd_sc_hd" / lef_rel
-        if _download(f"{SKY130_RAW}/{lef_rel}", dest_lef, force=force, optional=False):
-            downloaded.append(lef_rel)
+        jobs.append((lef_rel, cache_dir / "sky130_fd_sc_hd" / lef_rel, False))
         for corner in TIMING_CORNERS:
             lib_rel = f"cells/{folder}/{stem}__{corner}.lib.json"
-            dest_lib = cache_dir / "sky130_fd_sc_hd" / lib_rel
             optional = optional_lib or corner != FF_CORNER
-            if _download(f"{SKY130_RAW}/{lib_rel}", dest_lib, force=force, optional=optional):
-                downloaded.append(lib_rel)
+            jobs.append((lib_rel, cache_dir / "sky130_fd_sc_hd" / lib_rel, optional))
+
+    def _job(job: tuple[str, Path, bool]) -> Optional[str]:
+        rel, dest, optional = job
+        ok = _download(f"{SKY130_RAW}/{rel}", dest, force=force, optional=optional)
+        return rel if ok else None
+
+    todo = [j for j in jobs if force or not (j[1].exists() and j[1].stat().st_size > 0)]
+    done = {j[0] for j in jobs} - {j[0] for j in todo}
+    if todo:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for rel in pool.map(_job, todo):
+                if rel:
+                    done.add(rel)
+    downloaded.extend(j[0] for j in jobs if j[0] in done)
 
     # Tech folder (site / leftover)
     for rel in (

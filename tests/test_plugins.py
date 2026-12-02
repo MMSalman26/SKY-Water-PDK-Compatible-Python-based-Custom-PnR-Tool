@@ -58,5 +58,5 @@ def test_dummy_plugin_through_pipeline(pdk_cache, tmp_path):
     assert result["algorithms"]["placement"] == "tests.plugins.dummy_placement:DummyPlacement"
     assert result["report"]["qor_schema"] == 2
     assert result["report"]["algorithms"]["placement"].endswith("DummyPlacement")
-    assert result["design"].meta.get("completed_stage") == "routing"
+    assert result["design"].meta.get("completed_stage") == "opt_route"
     assert (tmp_path / "dummy_place" / "layout_view.json").exists()

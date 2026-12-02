@@ -53,6 +53,8 @@ def _merge_lef_timing(
             entry["capacitance"] = pinfo.get("capacitance", 0.0)
             entry["is_clock"] = pinfo.get("is_clock", False)
             entry["function"] = pinfo.get("function")
+            entry["max_transition"] = pinfo.get("max_transition")
+            entry["max_capacitance"] = pinfo.get("max_capacitance")
             entry["timing_arcs"] = pinfo.get("timing_arcs", [])
 
         width = float(geom.get("width", 0.0) or 0.0)
@@ -70,6 +72,9 @@ def _merge_lef_timing(
             "pins": pins,
             "obs": list(geom.get("obs") or []),
         }
+        for key in ("footprint", "dont_use"):
+            if key in timing:
+                merged[name][key] = timing[key]
         for key in ("internal_energy_pj", "clock_energy_pj", "internal_power", "internal_power_nw"):
             if key in timing:
                 merged[name][key] = timing[key]
@@ -99,6 +104,8 @@ def load_library_and_tech(cache_dir: Path) -> Tuple[Dict[str, Any], Dict[str, An
         "corner": FF_CORNER if "ff" in corners else "unknown",
         "cells": ff_cells,
         "corners": corners,
+        # sky130_fd_sc_hd liberty: default_max_transition 1.5 ns
+        "defaults": {"max_transition": 1.5, "max_capacitance": None},
     }
     return library, tech
 

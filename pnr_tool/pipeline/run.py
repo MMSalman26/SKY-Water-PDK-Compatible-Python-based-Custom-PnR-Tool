@@ -28,6 +28,7 @@ from pnr_tool.dft.replace import scan_replace
 from pnr_tool.dft.stitch import stitch_scan
 from pnr_tool.io.verilog_parser import elaborate, parse_verilog_file
 from pnr_tool.io.verilog_writer import write_verilog
+from pnr_tool.opt.stage import optimize
 from pnr_tool.pdk.fetch import fetch_pdk, pdk_ready
 from pnr_tool.pdk.loader import ensure_cells, load_library_and_tech
 from pnr_tool.pipeline.memory import MemoryTracker
@@ -43,6 +44,51 @@ AlgoIn = Union[str, PlacementAlgorithm, ClockOptAlgorithm, RoutingAlgorithm, Non
 
 class StageError(RuntimeError):
     pass
+
+
+_STAGE_ORDER = (
+    "elaborated",
+    "power_plan",
+    "placement",
+    "opt_place",
+    "tap",
+    "clock_opt",
+    "opt_cts",
+    "decap",
+    "routing",
+    "opt_route",
+)
+
+
+def _print_opt(summ: Dict[str, Any]) -> None:
+    if summ.get("skipped"):
+        return
+    a, b = summ.get("start") or {}, summ.get("end") or {}
+    print(
+        f"Opt {summ.get('stage')}: setup WNS {a.get('setup_wns_ns')} -> {b.get('setup_wns_ns')} ns, "
+        f"TNS {a.get('setup_tns_ns')} -> {b.get('setup_tns_ns')} ns, "
+        f"hold WNS {a.get('hold_wns_ns')} -> {b.get('hold_wns_ns')} ns "
+        f"({summ.get('runtime_s')} s)"
+    )
+
+
+def eco_route(design: DesignObject, config: Dict[str, Any], router: RoutingAlgorithm, nets) -> Dict[str, Any]:
+    """Re-route ``nets`` after an optimization edit.
+
+    Uses the incremental router entry point when one is available
+    (``pnr_tool.algorithms.droute.route_nets``); otherwise routes the whole
+    design again with the stage's router.
+    """
+    try:
+        from pnr_tool.algorithms.droute import route_nets  # type: ignore
+    except ImportError:
+        route_nets = None
+    if route_nets is not None:
+        try:
+            return route_nets(design, config, list(nets))
+        except Exception as exc:  # incremental router failed: fall back to a full re-route
+            print(f"ECO routing: incremental router failed ({exc!r}); re-routing the whole design")
+    return router.execute(design, config)
 
 
 def run_pipeline(
@@ -95,8 +141,11 @@ def run_pipeline(
         "power_plan": 0.0,
         "tap": 0.0,
         "decap": 0.0,
+        "opt_place": 0.0,
         "clock_opt": 0.0,
+        "opt_cts": 0.0,
         "routing": 0.0,
+        "opt_route": 0.0,
         "drc": 0.0,
         "sta": 0.0,
         "ir_drop": 0.0,
@@ -229,8 +278,30 @@ def run_pipeline(
     if stage == "placement" and not design.power_grid:
         plan_power(design, config)
 
+    # Legacy checkpoints inserted decaps before CTS ("tap_decap" / "decap").
+    # Those resume at CTS; the decap step below sees meta["decap"] and skips.
+    if stage in ("tap_decap", "decap") and not (design.clock_tree or {}).get("clock_nets"):
+        stage = "tap"
+
+    def _due(step: str) -> bool:
+        return _STAGE_ORDER.index(stage) < _STAGE_ORDER.index(step) if stage in _STAGE_ORDER else False
+
+    # Timing optimization after placement: chain restructuring, max slew/cap/
+    # fanout repair, setup sizing/buffering (before taps so new cells find room)
+    if _due("opt_place") and stage in ("placement",):
+        t0 = time.perf_counter()
+        summ = optimize(design, config, "post_place", clock_period_ns)
+        timing_s["opt_place"] = time.perf_counter() - t0
+        mem.sample()
+        validate_instances(design.instances, design.die_area)
+        _print_opt(summ)
+        design.meta["completed_stage"] = "opt_place"
+        if ckpt_enabled:
+            design.checkpoint(ckpt_dir, "opt_place")
+        stage = "opt_place"
+
     # Tap insertion (no fillers)
-    if stage in ("placement",):
+    if _due("tap"):
         try:
             t0 = time.perf_counter()
             tap_summary = insert_taps(design, config)
@@ -247,30 +318,8 @@ def run_pipeline(
         except Exception as exc:
             raise StageError(f"Tap insertion failed: {exc}") from exc
 
-    # Legacy combined tap_decap checkpoint → already past both physical stages
-    if stage == "tap_decap":
-        stage = "decap"
-
-    # Decap insertion (no fillers) — after taps so gaps account for tap occupancy
-    if stage in ("tap",):
-        try:
-            t0 = time.perf_counter()
-            decap_summary = insert_decaps(design, config)
-            timing_s["decap"] = time.perf_counter() - t0
-            mem.sample()
-            validate_instances(design.instances, design.die_area)
-            design.meta["completed_stage"] = "decap"
-            if ckpt_enabled:
-                design.checkpoint(ckpt_dir, "decap")
-            stage = "decap"
-            print(f"Decap: decaps={decap_summary.get('decaps', 0)} (no fillers)")
-        except ContractError as exc:
-            raise StageError(f"Decap contract failed: {exc}") from exc
-        except Exception as exc:
-            raise StageError(f"Decap insertion failed: {exc}") from exc
-
-    # Clock opt (TritonCTS inspired) — after tap/decap so legalizer sees physical occupancy
-    if stage in ("decap",):
+    # Clock opt (TritonCTS inspired) — after taps so the legalizer sees them
+    if _due("clock_opt"):
         try:
             t0 = time.perf_counter()
             clock_tree = cts.execute(design, config)
@@ -293,8 +342,43 @@ def run_pipeline(
         except Exception as exc:
             raise StageError(f"ClockOpt algorithm '{clock_id}' failed: {exc}") from exc
 
+    # Timing optimization after CTS: propagated clocks, setup then hold repair
+    if _due("opt_cts"):
+        t0 = time.perf_counter()
+        summ = optimize(design, config, "post_cts", clock_period_ns)
+        timing_s["opt_cts"] = time.perf_counter() - t0
+        mem.sample()
+        validate_instances(design.instances, design.die_area)
+        _print_opt(summ)
+        design.meta["completed_stage"] = "opt_cts"
+        if ckpt_enabled:
+            design.checkpoint(ckpt_dir, "opt_cts")
+        stage = "opt_cts"
+
+    # Decap insertion (no fillers) — after optimization so inserted / upsized
+    # cells were placed first; decaps fill what is left
+    if _due("decap"):
+        try:
+            t0 = time.perf_counter()
+            if design.meta.get("decap"):
+                decap_summary = design.meta["decap"]  # legacy checkpoint: already inserted
+            else:
+                decap_summary = insert_decaps(design, config)
+            timing_s["decap"] = time.perf_counter() - t0
+            mem.sample()
+            validate_instances(design.instances, design.die_area)
+            design.meta["completed_stage"] = "decap"
+            if ckpt_enabled:
+                design.checkpoint(ckpt_dir, "decap")
+            stage = "decap"
+            print(f"Decap: decaps={decap_summary.get('decaps', 0)} (no fillers)")
+        except ContractError as exc:
+            raise StageError(f"Decap contract failed: {exc}") from exc
+        except Exception as exc:
+            raise StageError(f"Decap insertion failed: {exc}") from exc
+
     # Routing (FastRoute inspired)
-    if stage in ("clock_opt",):
+    if _due("routing"):
         try:
             t0 = time.perf_counter()
             routing = router.execute(design, config)
@@ -313,6 +397,31 @@ def run_pipeline(
             raise StageError(f"Routing contract failed: {exc}") from exc
         except Exception as exc:
             raise StageError(f"Routing algorithm '{routing_id}' failed: {exc}") from exc
+
+    # Timing optimization on routed parasitics; nets it changed are re-routed
+    if _due("opt_route"):
+        t0 = time.perf_counter()
+        summ = optimize(design, config, "post_route", clock_period_ns)
+        timing_s["opt_route"] = time.perf_counter() - t0
+        _print_opt(summ)
+        eco = [n for n in (design.meta.get("opt") or {}).get("eco_nets", []) if n in design.nets]
+        if eco:
+            t0 = time.perf_counter()
+            design.routing = eco_route(design, config, router, eco)
+            validate_routing(design.routing)
+            timing_s["routing"] += time.perf_counter() - t0
+            print(f"ECO routing: {len(eco)} changed net(s) re-routed")
+        mem.sample()
+        validate_instances(design.instances, design.die_area)
+        design.meta["completed_stage"] = "opt_route"
+        if ckpt_enabled:
+            design.checkpoint(ckpt_dir, "opt_route")
+        write_layout_view(design, "routing", out_dir, config)
+        stage = "opt_route"
+
+    # Final netlist: includes optimizer edits (resized / inserted / restructured cells)
+    final_v = write_verilog(design, out_dir / f"{design.name}.final.v")
+    print(f"Final netlist: {final_v}")
 
     print("Running DRC / STA / IR Drop ...")
     t0 = time.perf_counter()

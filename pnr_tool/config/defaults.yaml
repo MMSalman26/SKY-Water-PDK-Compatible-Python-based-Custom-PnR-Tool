@@ -111,6 +111,28 @@ placement:
     target_density: null  # null = utilization + 0.08
     bins: 0               # 0 = auto (power of two near sqrt(cells))
 
+# Timing optimization (OpenROAD rsz / Innovus optDesign ideas): runs after
+# placement, after CTS and after routing. See pnr_tool/opt/.
+opt:
+  enable: true
+  stages: [post_place, post_cts, post_route]
+  restructure: true          # AND/OR/XOR chains on critical paths -> prefix trees
+  chain_min_length: 4
+  max_fanout: 16             # buffer nets with more sinks than this
+  slew_margin: 0.8           # repair at 80 % of liberty max_transition
+  cap_margin: 0.8            # repair at 80 % of liberty max_capacitance
+  buffer_group_max_load_pf: 0.12
+  setup_margin_ns: 0.05      # target setup slack
+  setup_iterations: 30
+  setup_paths_per_iteration: 200
+  hold: true
+  hold_margin_ns: 0.02
+  hold_iterations: 8
+  net_weights: true          # slack-based net weights for timing-driven placement (meta["net_weights"])
+  net_weight_max: 4.0
+  estimate_layer: met2       # RC layer for pre-route wire estimates
+  estimate_detour: 1.35      # pre-route MST length x this ~ routed length (calibrated on PicoRV32)
+
 # Tapcell insertion (no fillers)
 tap:
   enable: true
